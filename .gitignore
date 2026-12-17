@@ -28,5 +28,11 @@ assets/.aistudio/
 .DS_Store
 Thumbs.db
 
+# Local helper scripts / logs
+_check.bat
+_status.ps1
+_status.txt
+build.log
+
 # Rust (Tauri) build artifacts, if ever restored
 src-tauri/target/

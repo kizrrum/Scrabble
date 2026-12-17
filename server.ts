@@ -166,17 +166,22 @@ function appendGameResult(rec: {
   oppScore: number;
   result: string;
 }): void {
-  ensureHistoryFile();
-  const row = [
-    new Date().toISOString(),
-    csvEscape(rec.mode),
-    csvEscape(rec.myName),
-    csvEscape(rec.oppName),
-    rec.myScore,
-    rec.oppScore,
-    csvEscape(rec.result)
-  ].join(',');
-  fs.appendFileSync(HISTORY_FILE, row + '\n', 'utf8');
+  try {
+    ensureHistoryFile();
+    const row = [
+      new Date().toISOString(),
+      csvEscape(rec.mode),
+      csvEscape(rec.myName),
+      csvEscape(rec.oppName),
+      rec.myScore,
+      rec.oppScore,
+      csvEscape(rec.result)
+    ].join(',');
+    fs.appendFileSync(HISTORY_FILE, row + '\n', 'utf8');
+  } catch (err) {
+    // Никогда не роняем сервер из-за проблем с файлом истории
+    console.error('[erudit] Не удалось записать историю партий:', err);
+  }
 }
 
 function parseCsvLine(line: string): string[] {
@@ -203,26 +208,32 @@ function parseCsvLine(line: string): string[] {
 }
 
 function readHistory(limit: number): Array<{ timestamp: string; mode: string; myName: string; oppName: string; myScore: number; oppScore: number; result: string }> {
-  ensureHistoryFile();
-  const content = fs.readFileSync(HISTORY_FILE, 'utf8');
-  const lines = content.split(/\r?\n/).filter(l => l.trim().length > 0);
-  const rows: Array<{ timestamp: string; mode: string; myName: string; oppName: string; myScore: number; oppScore: number; result: string }> = [];
-  for (const line of lines) {
-    if (line === HISTORY_HEADER) continue;
-    const parts = parseCsvLine(line);
-    if (parts.length < 7) continue;
-    rows.push({
-      timestamp: parts[0],
-      mode: parts[1],
-      myName: parts[2],
-      oppName: parts[3],
-      myScore: parseInt(parts[4], 10) || 0,
-      oppScore: parseInt(parts[5], 10) || 0,
-      result: parts[6]
-    });
+  try {
+    ensureHistoryFile();
+    const content = fs.readFileSync(HISTORY_FILE, 'utf8');
+    const lines = content.split(/\r?\n/).filter(l => l.trim().length > 0);
+    const rows: Array<{ timestamp: string; mode: string; myName: string; oppName: string; myScore: number; oppScore: number; result: string }> = [];
+    for (const line of lines) {
+      if (line === HISTORY_HEADER) continue;
+      const parts = parseCsvLine(line);
+      if (parts.length < 7) continue;
+      rows.push({
+        timestamp: parts[0],
+        mode: parts[1],
+        myName: parts[2],
+        oppName: parts[3],
+        myScore: parseInt(parts[4], 10) || 0,
+        oppScore: parseInt(parts[5], 10) || 0,
+        result: parts[6]
+      });
+    }
+    rows.reverse(); // most recent first
+    return rows.slice(0, limit);
+  } catch (err) {
+    // Отдаём пустой список вместо 500, если файл недоступен/повреждён
+    console.error('[erudit] Не удалось прочитать историю партий:', err);
+    return [];
   }
-  rows.reverse(); // most recent first
-  return rows.slice(0, limit);
 }
 
 async function startServer() {
@@ -421,7 +432,19 @@ async function startServer() {
     let currentRoomCode: string | null = null;
     let currentPlayerRole: 'p1' | 'p2' | null = null;
 
-    socket.on('create_room', ({ playerName }: { playerName?: string }, callback) => {
+    // Оборачиваем каждый обработчик в try/catch: один некорректный пакет
+    // от клиента больше не может уронить весь процесс сервера.
+    const safeOn = (event: string, handler: (...args: any[]) => void) => {
+      socket.on(event, (...args: any[]) => {
+        try {
+          handler(...args);
+        } catch (err) {
+          console.error(`[erudit] Ошибка в обработчике "${event}":`, err);
+        }
+      });
+    };
+
+    safeOn('create_room', ({ playerName }: { playerName?: string } = {}, callback?: Function) => {
       const code = Math.random().toString(36).substring(2, 8).toUpperCase();
       const bag = generateLetterBag();
       const p1Rack = bag.splice(0, 7);
@@ -466,7 +489,7 @@ async function startServer() {
       }
     });
 
-    socket.on('join_room', ({ code, playerName, role, token }: { code: string; playerName?: string; role?: 'p1' | 'p2' | 'spectator'; token?: string }, callback) => {
+    safeOn('join_room', ({ code, playerName, role, token }: { code: string; playerName?: string; role?: 'p1' | 'p2' | 'spectator'; token?: string } = { code: '' }, callback?: Function) => {
       const cleanCode = (code || '').trim().toUpperCase();
       const room = rooms.get(cleanCode);
 
@@ -605,7 +628,7 @@ async function startServer() {
       if (typeof callback === 'function') callback({ success: false, message: 'Комната уже заполнена' });
     });
 
-    socket.on('make_move', ({ code, role, placedTiles, moveScore, word, breakdown }: { code: string; role: 'p1' | 'p2'; placedTiles: PlacedTile[]; moveScore: number; word: string; breakdown?: string }, callback) => {
+    safeOn('make_move', ({ code, role, placedTiles, moveScore, word, breakdown }: { code: string; role: 'p1' | 'p2'; placedTiles: PlacedTile[]; moveScore: number; word: string; breakdown?: string } = {} as any, callback?: Function) => {
       const room = rooms.get(code);
       if (!room) {
         if (typeof callback === 'function') callback({ success: false, message: 'Сессия не найдена' });
@@ -622,11 +645,28 @@ async function startServer() {
         return;
       }
 
+      // Валидация хода: координаты должны быть целыми и в пределах доски,
+      // иначе обращение к room.board[row][col] уронило бы процесс.
+      const boardSize = room.board.length;
+      const tiles = Array.isArray(placedTiles) ? placedTiles : [];
+      const tilesValid = tiles.length > 0 && tiles.every((pt) =>
+        pt && pt.tile && typeof pt.tile.id === 'string' &&
+        Number.isInteger(pt.row) && Number.isInteger(pt.col) &&
+        pt.row >= 0 && pt.row < boardSize && pt.col >= 0 && pt.col < boardSize
+      );
+      if (!tilesValid) {
+        if (typeof callback === 'function') callback({ success: false, message: 'Некорректный ход' });
+        return;
+      }
+
+      const safeScore = Number.isFinite(moveScore) ? Number(moveScore) : 0;
+      const safeWord = typeof word === 'string' && word.trim() ? word : 'ход';
+
       const player = role === 'p1' ? room.p1 : room.p2;
       if (!player) return;
 
       // Update board
-      for (const pt of placedTiles) {
+      for (const pt of tiles) {
         room.board[pt.row][pt.col] = pt.tile;
         // Remove from player's rack
         player.rack = player.rack.filter(t => t.id !== pt.tile.id);
@@ -639,12 +679,12 @@ async function startServer() {
         player.rack.push(...drawn);
       }
 
-      player.score += moveScore;
+      player.score += safeScore;
 
       room.moveHistory.unshift({
         player: player.name,
-        word: word.toUpperCase(),
-        points: moveScore,
+        word: safeWord.toUpperCase(),
+        points: safeScore,
         breakdown,
         time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       });
@@ -669,7 +709,7 @@ async function startServer() {
       }
     });
 
-    socket.on('pass_turn', ({ code, role }: { code: string; role: 'p1' | 'p2' }, callback) => {
+    safeOn('pass_turn', ({ code, role }: { code: string; role: 'p1' | 'p2' } = {} as any, callback?: Function) => {
       const room = rooms.get(code);
       if (!room || room.turn !== role) return;
       if (room.status !== 'active') return;
@@ -699,7 +739,7 @@ async function startServer() {
       if (typeof callback === 'function') callback({ success: true });
     });
 
-    socket.on('swap_tiles', ({ code, role, tileIds }: { code: string; role: 'p1' | 'p2'; tileIds: string[] }, callback) => {
+    safeOn('swap_tiles', ({ code, role, tileIds }: { code: string; role: 'p1' | 'p2'; tileIds: string[] } = {} as any, callback?: Function) => {
       const room = rooms.get(code);
       if (!room || room.turn !== role) return;
       if (room.status !== 'active') return;
@@ -707,9 +747,15 @@ async function startServer() {
       const player = role === 'p1' ? room.p1 : room.p2;
       if (!player) return;
 
+      const ids = Array.isArray(tileIds) ? tileIds : [];
+      if (ids.length === 0) {
+        if (typeof callback === 'function') callback({ success: false, message: 'Нечего менять' });
+        return;
+      }
+
       const swapped: TileData[] = [];
       player.rack = player.rack.filter(t => {
-        if (tileIds.includes(t.id)) {
+        if (ids.includes(t.id)) {
           swapped.push(t);
           return false;
         }
@@ -743,16 +789,16 @@ async function startServer() {
       if (typeof callback === 'function') callback({ success: true });
     });
 
-    socket.on('chat_message', ({ code, text }: { code: string; text: string }) => {
+    safeOn('chat_message', ({ code, text }: { code: string; text: string } = {} as any) => {
       const room = rooms.get(code);
-      if (!room || !text.trim()) return;
+      if (!room || typeof text !== 'string' || !text.trim()) return;
 
       const player = socket.id === room.p1?.id ? room.p1 : socket.id === room.p2?.id ? room.p2 : null;
       const senderName = player ? player.name : 'Зритель';
 
       const msg: ChatMessage = {
         sender: senderName,
-        text: text.trim(),
+        text: text.slice(0, 500).trim(),
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
 
@@ -761,7 +807,7 @@ async function startServer() {
       io.to(code).emit('chat_update', room.chat);
     });
 
-    socket.on('disconnect', () => {
+    safeOn('disconnect', () => {
       if (currentRoomCode && currentPlayerRole) {
         const room = rooms.get(currentRoomCode);
         if (room) {
@@ -880,8 +926,51 @@ async function startServer() {
     });
   }
 
+  // Единый обработчик ошибок Express: отдаём 500 вместо падения процесса
+  // (например, при некорректном JSON в теле запроса).
+  app.use((err: any, _req: any, res: any, _next: any) => {
+    console.error('[erudit] Ошибка запроса:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'internal error' });
+  });
+
+  // Явная диагностика ошибок порта (например, EADDRINUSE в логах pm2).
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`❌ Порт ${PORT} занят. Освободите его: pm2 delete scrabble; fuser -k ${PORT}/tcp`);
+    } else {
+      console.error('❌ Ошибка HTTP-сервера:', err);
+    }
+    process.exit(1);
+  });
+
+  // Корректное завершение по сигналам pm2 (SIGTERM/SIGINT).
+  let shuttingDown = false;
+  function shutdown(signal: string) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[erudit] ${signal}: завершаю работу...`);
+    io.close();
+    httpServer.close(() => process.exit(0));
+    // Страховка, если сокеты не закроются вовремя
+    setTimeout(() => process.exit(0), 5000).unref();
+  }
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[erudit] Необработанный отказ промиса:', reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[erudit] Необработанное исключение:', err);
+    process.exit(1);
+  });
+
+  console.log(
+    `[erudit] NODE_ENV=${process.env.NODE_ENV ?? '-'} PORT=${PORT} mode=${isDev ? 'dev' : 'prod'} ` +
+    `cwd=${process.cwd()} dist=${fs.existsSync(distIndex)}`
+  );
+
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server & Socket.io running on http://localhost:${PORT}`);
+    console.log(`Server & Socket.io running on http://0.0.0.0:${PORT}`);
   });
 }
 

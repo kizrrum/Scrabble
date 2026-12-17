@@ -854,28 +854,30 @@ async function startServer() {
     broadcastRoomState(room);
   }
 
-  // Serve the app: in production we serve the built frontend from ./dist,
-  // otherwise we mount Vite in middleware mode for live development.
+  // Serve the app. Production is the default (so `node dist/server.cjs` works
+  // everywhere, including pm2 on the NAS); development (Vite middleware with
+  // HMR) is enabled explicitly via `npm run dev` / `--dev` / NODE_ENV=development.
   const distPath = path.join(process.cwd(), 'dist');
   const distIndex = path.join(distPath, 'index.html');
-  const isProduction = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+  const isDev = process.env.NODE_ENV !== 'production'
+    && (process.argv.includes('--dev') || process.env.NODE_ENV === 'development');
 
-  if (isProduction) {
-    if (!fs.existsSync(distIndex)) {
-      console.error('❌ dist/index.html не найден. Сначала соберите проект: npm run build (или запустите npm run dev).');
-      process.exit(1);
-    }
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(distIndex);
-    });
-  } else {
+  if (isDev) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa'
     });
     app.use(vite.middlewares);
+  } else {
+    if (!fs.existsSync(distIndex)) {
+      console.error('❌ dist/index.html не найден. Сначала соберите проект: npm run build');
+      process.exit(1);
+    }
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(distIndex);
+    });
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {

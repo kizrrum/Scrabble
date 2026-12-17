@@ -34,5 +34,8 @@ _status.ps1
 _status.txt
 build.log
 
+# Stray install artifacts / temp dirs
+.nm_orphan/
+
 # Rust (Tauri) build artifacts, if ever restored
 src-tauri/target/

@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+server.cjs
+server.cjs.map
+
+# Crash dumps / junk
+core.*
+*.bak
+*.log
+
+# Local runtime data
+data/
+
+# Editor / tooling backups
+.vibe/
+assets/.aistudio/
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Rust (Tauri) build artifacts, if ever restored
+src-tauri/target/

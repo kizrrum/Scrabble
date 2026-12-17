@@ -1,0 +1,878 @@
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import os from 'os';
+import fs from 'fs';
+import { execSync } from 'child_process';
+import { Server, Socket } from 'socket.io';
+import { createServer as createViteServer } from 'vite';
+
+const VIRTUAL_ADAPTER_RE = /amnezia|vethernet|virtual|loopback|vbox|vmware|wsl|docker|vpn|tailscale|zerotier|локальной/i;
+
+function isLikelyPhysicalInterface(name: string): boolean {
+  return !VIRTUAL_ADAPTER_RE.test(name);
+}
+
+// CGNAT addresses (RFC 6598, 100.64.0.0/10) are handed out by Tailscale,
+// ZeroTier and carrier-grade NAT. They are reachable only inside the private
+// overlay and MUST never be advertised as a public game-server address.
+function isCarrierGradeNatIp(ip: string): boolean {
+  const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const a = parseInt(m[1], 10);
+  const b = parseInt(m[2], 10);
+  return a === 100 && b >= 64 && b <= 127;
+}
+
+interface TileData {
+  id: string;
+  letter: string;
+  points: number;
+}
+
+interface PlacedTile {
+  row: number;
+  col: number;
+  tile: TileData;
+}
+
+interface Player {
+  id: string; // socket.id
+  token: string;
+  role: 'p1' | 'p2';
+  name: string;
+  score: number;
+  rack: TileData[];
+  connected: boolean;
+}
+
+interface ChatMessage {
+  sender: string;
+  text: string;
+  timestamp: string;
+}
+
+interface Room {
+  code: string;
+  created: number;
+  board: (TileData | null)[][];
+  bag: TileData[];
+  turn: 'p1' | 'p2';
+  p1: Player | null;
+  p2: Player | null;
+  moveHistory: Array<{ player: string; word: string; points: number; time: string; breakdown?: string }>;
+  chat: ChatMessage[];
+  status: 'waiting' | 'active' | 'finished';
+  winner?: string;
+  passCount: number;
+  reconnectTimers: Record<string, NodeJS.Timeout>;
+}
+
+// Letter distribution must match the single-player client (src/constants/letters.ts)
+// so that PvP and single-player games use the identical set. No wildcards.
+const LETTER_DISTRIBUTION: Record<string, { count: number; points: number }> = {
+  'А': { count: 10, points: 1 },
+  'Б': { count: 3, points: 3 },
+  'В': { count: 5, points: 2 },
+  'Г': { count: 3, points: 3 },
+  'Д': { count: 5, points: 2 },
+  'Е': { count: 9, points: 1 },
+  'Ё': { count: 1, points: 3 },
+  'Ж': { count: 2, points: 5 },
+  'З': { count: 2, points: 5 },
+  'И': { count: 8, points: 1 },
+  'Й': { count: 4, points: 2 },
+  'К': { count: 6, points: 2 },
+  'Л': { count: 4, points: 2 },
+  'М': { count: 5, points: 2 },
+  'Н': { count: 8, points: 1 },
+  'О': { count: 10, points: 1 },
+  'П': { count: 6, points: 2 },
+  'Р': { count: 6, points: 2 },
+  'С': { count: 6, points: 2 },
+  'Т': { count: 5, points: 2 },
+  'У': { count: 3, points: 3 },
+  'Ф': { count: 1, points: 10 },
+  'Х': { count: 2, points: 5 },
+  'Ц': { count: 1, points: 10 },
+  'Ч': { count: 2, points: 5 },
+  'Ш': { count: 1, points: 10 },
+  'Щ': { count: 1, points: 10 },
+  'Ъ': { count: 1, points: 10 },
+  'Ы': { count: 2, points: 5 },
+  'Ь': { count: 2, points: 5 },
+  'Э': { count: 1, points: 10 },
+  'Ю': { count: 1, points: 10 },
+  'Я': { count: 3, points: 3 },
+};
+
+function createEmptyBoard(): (TileData | null)[][] {
+  const board: (TileData | null)[][] = [];
+  for (let r = 0; r < 15; r++) {
+    const row: (TileData | null)[] = [];
+    for (let c = 0; c < 15; c++) {
+      row.push(null);
+    }
+    board.push(row);
+  }
+  return board;
+}
+
+function generateLetterBag(): TileData[] {
+  const bag: TileData[] = [];
+  let idCounter = 1;
+  for (const [letter, config] of Object.entries(LETTER_DISTRIBUTION)) {
+    for (let i = 0; i < config.count; i++) {
+      bag.push({
+        id: `tile_${letter}_${idCounter++}`,
+        letter,
+        points: config.points
+      });
+    }
+  }
+  // Shuffle
+  for (let i = bag.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [bag[i], bag[j]] = [bag[j], bag[i]];
+  }
+  return bag;
+}
+
+const rooms: Map<string, Room> = new Map();
+
+// How long to keep an abandoned room alive after a player disconnects
+// before automatically deleting it, so the opponent can reconnect. 5 minutes.
+const RECONNECT_TIMEOUT_MS = 5 * 60 * 1000;
+
+// ---- Long-term game history (simple CSV file) -----------------------------
+const DATA_DIR = path.join(process.cwd(), 'data');
+const HISTORY_FILE = path.join(DATA_DIR, 'game_history.csv');
+const HISTORY_HEADER = 'ts,mode,my_name,opp_name,my_score,opp_score,result';
+
+function csvEscape(value: string | number): string {
+  const s = String(value);
+  return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function ensureHistoryFile(): void {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(HISTORY_FILE)) fs.writeFileSync(HISTORY_FILE, HISTORY_HEADER + '\n', 'utf8');
+}
+
+function appendGameResult(rec: {
+  mode: string;
+  myName: string;
+  oppName: string;
+  myScore: number;
+  oppScore: number;
+  result: string;
+}): void {
+  ensureHistoryFile();
+  const row = [
+    new Date().toISOString(),
+    csvEscape(rec.mode),
+    csvEscape(rec.myName),
+    csvEscape(rec.oppName),
+    rec.myScore,
+    rec.oppScore,
+    csvEscape(rec.result)
+  ].join(',');
+  fs.appendFileSync(HISTORY_FILE, row + '\n', 'utf8');
+}
+
+function parseCsvLine(line: string): string[] {
+  const result: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { field += '"'; i++; }
+        else inQuotes = false;
+      } else field += ch;
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      result.push(field); field = '';
+    } else {
+      field += ch;
+    }
+  }
+  result.push(field);
+  return result;
+}
+
+function readHistory(limit: number): Array<{ timestamp: string; mode: string; myName: string; oppName: string; myScore: number; oppScore: number; result: string }> {
+  ensureHistoryFile();
+  const content = fs.readFileSync(HISTORY_FILE, 'utf8');
+  const lines = content.split(/\r?\n/).filter(l => l.trim().length > 0);
+  const rows: Array<{ timestamp: string; mode: string; myName: string; oppName: string; myScore: number; oppScore: number; result: string }> = [];
+  for (const line of lines) {
+    if (line === HISTORY_HEADER) continue;
+    const parts = parseCsvLine(line);
+    if (parts.length < 7) continue;
+    rows.push({
+      timestamp: parts[0],
+      mode: parts[1],
+      myName: parts[2],
+      oppName: parts[3],
+      myScore: parseInt(parts[4], 10) || 0,
+      oppScore: parseInt(parts[5], 10) || 0,
+      result: parts[6]
+    });
+  }
+  rows.reverse(); // most recent first
+  return rows.slice(0, limit);
+}
+
+async function startServer() {
+  const app = express();
+  const httpServer = http.createServer(app);
+  const io = new Server(httpServer, {
+    cors: { origin: '*' }
+  });
+
+  const PORT = 3002;
+
+  app.use(express.json());
+
+  app.get('/api/health', (req, res) => {
+    res.json({ status: 'ok', activeRooms: rooms.size });
+  });
+
+  app.get('/api/rooms', (req, res) => {
+    const list = [];
+    for (const [code, room] of rooms.entries()) {
+      list.push({
+        code: room.code,
+        p1Name: room.p1?.name || 'Игрок 1',
+        p2Name: room.p2?.name || (room.status === 'waiting' ? 'Ожидание...' : 'Игрок 2'),
+        p1Score: room.p1?.score || 0,
+        p2Score: room.p2?.score || 0,
+        status: room.status,
+        created: room.created,
+        turn: room.turn
+      });
+    }
+    res.json({ rooms: list });
+  });
+
+  app.get('/api/network-ip', (req, res) => {
+    // 0. If client accessed via an IP host header (e.g. 192.168.1.177:3000)
+    const hostHeader = (req.headers.host || '').split(':')[0];
+    if (hostHeader && hostHeader !== 'localhost' && hostHeader !== '127.0.0.1' && /^\d+\.\d+\.\d+\.\d+$/.test(hostHeader)) {
+      return res.json({ ip: hostHeader, port: PORT, source: 'host_header' });
+    }
+
+    const interfaces = os.networkInterfaces();
+
+    // 1. On Windows, try to get active default gateway interface name
+    if (process.platform === 'win32') {
+      try {
+        const psCmd = 'powershell -NoProfile -Command "(Get-NetRoute -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue | Get-NetIPInterface -ErrorAction SilentlyContinue).InterfaceAlias"';
+        const output = execSync(psCmd, { encoding: 'utf8', timeout: 2000 }).trim();
+        const lines = output.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+
+        for (const alias of lines) {
+          if (!isLikelyPhysicalInterface(alias)) continue;
+          if (interfaces[alias]) {
+            const ipv4Info = interfaces[alias]?.find(iface => iface.family === 'IPv4' && !iface.internal);
+            if (ipv4Info && ipv4Info.address && !ipv4Info.address.startsWith('127.')) {
+              return res.json({ ip: ipv4Info.address, port: PORT, interface: alias });
+            }
+          }
+        }
+      } catch (e) {
+        // Ignore PowerShell lookup error
+      }
+
+      try {
+        const wmicCmd = 'wmic path Win32_NetworkAdapterConfiguration where "IPEnabled=True and DefaultIPGateway is not null" get InterfaceIndex /value';
+        const indexOutput = execSync(wmicCmd, { encoding: 'utf8', timeout: 2000 });
+        const matchIndex = indexOutput.match(/InterfaceIndex=(\d+)/);
+        if (matchIndex) {
+          const idx = matchIndex[1];
+          const nameCmd = `wmic path Win32_NetworkAdapter where "InterfaceIndex=${idx}" get NetConnectionID /value`;
+          const nameOutput = execSync(nameCmd, { encoding: 'utf8', timeout: 2000 });
+          const matchName = nameOutput.match(/NetConnectionID=(.+)/);
+          if (matchName) {
+            const adapterName = matchName[1].trim();
+            if (isLikelyPhysicalInterface(adapterName) && interfaces[adapterName]) {
+              const ipv4Info = interfaces[adapterName]?.find(iface => iface.family === 'IPv4' && !iface.internal);
+              if (ipv4Info && ipv4Info.address && !ipv4Info.address.startsWith('127.')) {
+                return res.json({ ip: ipv4Info.address, port: PORT, interface: adapterName });
+              }
+            }
+          }
+        }
+      } catch (e) {
+        // Ignore WMIC lookup error
+      }
+    }
+
+    // 1.5 On Linux / Darwin, try to get active default gateway IP via `ip route` or `hostname -I`
+    if (process.platform === 'linux' || process.platform === 'darwin') {
+      try {
+        const routeOut = execSync('ip route get 1.1.1.1 2>/dev/null', { encoding: 'utf8', timeout: 2000 });
+        const match = routeOut.match(/src\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
+        if (match && match[1] && !match[1].startsWith('127.') && !isCarrierGradeNatIp(match[1])) {
+          return res.json({ ip: match[1], port: PORT, source: 'linux_ip_route' });
+        }
+      } catch (e) {}
+
+      try {
+        const hostOut = execSync('hostname -I 2>/dev/null', { encoding: 'utf8', timeout: 2000 }).trim();
+        const ips = hostOut.split(/\s+/).filter(ip => /^\d+\.\d+\.\d+\.\d+$/.test(ip) && !ip.startsWith('127.') && !isCarrierGradeNatIp(ip));
+        const pref192 = ips.find(ip => ip.startsWith('192.168.'));
+        if (pref192) return res.json({ ip: pref192, port: PORT, source: 'hostname_i' });
+        if (ips[0]) return res.json({ ip: ips[0], port: PORT, source: 'hostname_i' });
+      } catch (e) {}
+    }
+
+    // 2. Fallback filtering: skip virtual adapters and rank physical networks
+    const candidates: { ip: string; name: string; score: number }[] = [];
+
+    for (const name of Object.keys(interfaces)) {
+      if (VIRTUAL_ADAPTER_RE.test(name)) {
+        continue;
+      }
+
+      for (const iface of interfaces[name] || []) {
+        if (iface.family === 'IPv4' && !iface.internal) {
+          const ip = iface.address;
+          if (isCarrierGradeNatIp(ip)) continue;
+          let score = 0;
+
+          if (ip.startsWith('192.168.')) {
+            score += 100;
+          } else if (ip.startsWith('10.')) {
+            score += 50;
+          } else if (ip.startsWith('172.')) {
+            score += 20;
+          }
+
+          if (ip.startsWith('192.168.56.') || ip.startsWith('172.20.') || ip.startsWith('172.27.')) {
+            score -= 200;
+          }
+
+          candidates.push({ ip, name, score });
+        }
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    if (candidates.length > 0 && candidates[0].score > 0) {
+      return res.json({ ip: candidates[0].ip, port: PORT, interface: candidates[0].name });
+    }
+
+    // Fallback if no specific adapter matched
+    for (const name of Object.keys(interfaces)) {
+      for (const iface of interfaces[name] || []) {
+        if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('127.') && !isCarrierGradeNatIp(iface.address)) {
+          return res.json({ ip: iface.address, port: PORT, interface: name });
+        }
+      }
+    }
+
+    res.json({ ip: 'localhost', port: PORT });
+  });
+
+  // Game history: long-term records of finished games
+  app.get('/api/history', (req, res) => {
+    const requested = parseInt(String(req.query.limit || '50'), 10);
+    const limit = Number.isFinite(requested) ? Math.min(Math.max(requested, 1), 500) : 50;
+    res.json({ history: readHistory(limit) });
+  });
+
+  app.post('/api/game-result', (req, res) => {
+    const b = req.body || {};
+    if (b.mode !== 'single' && b.mode !== 'pvp') {
+      return res.status(400).json({ error: 'invalid mode' });
+    }
+    const myScore = Number(b.myScore);
+    const oppScore = Number(b.oppScore);
+    if (!Number.isFinite(myScore) || !Number.isFinite(oppScore)) {
+      return res.status(400).json({ error: 'invalid score' });
+    }
+    const result =
+      myScore > oppScore ? 'win' : myScore < oppScore ? 'loss' : 'draw';
+    appendGameResult({
+      mode: b.mode,
+      myName: typeof b.myName === 'string' && b.myName.trim() ? b.myName.trim() : 'Игрок',
+      oppName: typeof b.oppName === 'string' && b.oppName.trim() ? b.oppName.trim() : 'Соперник',
+      myScore,
+      oppScore,
+      result
+    });
+    res.json({ ok: true });
+  });
+
+  function broadcastRoomState(room: Room) {
+    if (room.p1?.id) {
+      io.to(room.p1.id).emit('room_state_update', sanitizeRoomState(room, 'p1'));
+    }
+    if (room.p2?.id) {
+      io.to(room.p2.id).emit('room_state_update', sanitizeRoomState(room, 'p2'));
+    }
+    io.to(room.code).emit('room_state_update_spectator', sanitizeRoomState(room, 'spectator'));
+  }
+
+  io.on('connection', (socket: Socket) => {
+    let currentRoomCode: string | null = null;
+    let currentPlayerRole: 'p1' | 'p2' | null = null;
+
+    socket.on('create_room', ({ playerName }: { playerName?: string }, callback) => {
+      const code = Math.random().toString(36).substring(2, 8).toUpperCase();
+      const bag = generateLetterBag();
+      const p1Rack = bag.splice(0, 7);
+      const p1Token = 'p1_tok_' + Math.random().toString(36).substring(2) + Date.now().toString(36);
+
+      const room: Room = {
+        code,
+        created: Date.now(),
+        board: createEmptyBoard(),
+        bag,
+        turn: 'p1',
+        p1: {
+          id: socket.id,
+          token: p1Token,
+          role: 'p1',
+          name: playerName || 'Игрок 1',
+          score: 0,
+          rack: p1Rack,
+          connected: true
+        },
+        p2: null,
+        moveHistory: [],
+        chat: [{ sender: 'Система', text: `Комната ${code} создана. Ожидание соперника...`, timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }],
+        status: 'waiting',
+        passCount: 0,
+        reconnectTimers: {}
+      };
+
+      rooms.set(code, room);
+      socket.join(code);
+      currentRoomCode = code;
+      currentPlayerRole = 'p1';
+
+      if (typeof callback === 'function') {
+        callback({
+          success: true,
+          code,
+          role: 'p1',
+          token: p1Token,
+          roomState: sanitizeRoomState(room, 'p1')
+        });
+      }
+    });
+
+    socket.on('join_room', ({ code, playerName, role, token }: { code: string; playerName?: string; role?: 'p1' | 'p2' | 'spectator'; token?: string }, callback) => {
+      const cleanCode = (code || '').trim().toUpperCase();
+      const room = rooms.get(cleanCode);
+
+      if (!room) {
+        if (typeof callback === 'function') callback({ success: false, message: 'Комната не найдена' });
+        return;
+      }
+
+      // Reconnect P1 if token matches P1's secret token
+      if (room.p1 && ((token && room.p1.token === token) || (role === 'p1' && token === room.p1.token))) {
+        room.p1.id = socket.id;
+        room.p1.connected = true;
+        if (playerName) room.p1.name = playerName;
+        socket.join(cleanCode);
+        currentRoomCode = cleanCode;
+        currentPlayerRole = 'p1';
+
+        if (room.reconnectTimers['p1']) {
+          clearTimeout(room.reconnectTimers['p1']);
+          delete room.reconnectTimers['p1'];
+        }
+
+        room.chat.push({
+          sender: 'Система',
+          text: `${room.p1.name} переподключился к игре.`,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        });
+
+        if (typeof callback === 'function') {
+          callback({
+            success: true,
+            code: cleanCode,
+            role: 'p1',
+            token: room.p1.token,
+            roomState: sanitizeRoomState(room, 'p1')
+          });
+        }
+        broadcastRoomState(room);
+        return;
+      }
+
+      // Reconnect P2 if token matches P2's secret token
+      if (room.p2 && ((token && room.p2.token === token) || (role === 'p2' && token === room.p2.token))) {
+        room.p2.id = socket.id;
+        room.p2.connected = true;
+        if (playerName) room.p2.name = playerName;
+        socket.join(cleanCode);
+        currentRoomCode = cleanCode;
+        currentPlayerRole = 'p2';
+
+        if (room.reconnectTimers['p2']) {
+          clearTimeout(room.reconnectTimers['p2']);
+          delete room.reconnectTimers['p2'];
+        }
+
+        room.chat.push({
+          sender: 'Система',
+          text: `${room.p2.name} переподключился к игре.`,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        });
+
+        if (typeof callback === 'function') {
+          callback({
+            success: true,
+            code: cleanCode,
+            role: 'p2',
+            token: room.p2.token,
+            roomState: sanitizeRoomState(room, 'p2')
+          });
+        }
+        broadcastRoomState(room);
+        return;
+      }
+
+      // If not reconnecting as P1 or P2, join as new P2 if room is waiting
+      if (!room.p2) {
+        const p2Rack = room.bag.splice(0, 7);
+        const p2Token = 'p2_tok_' + Math.random().toString(36).substring(2) + Date.now().toString(36);
+        room.p2 = {
+          id: socket.id,
+          token: p2Token,
+          role: 'p2',
+          name: playerName || 'Игрок 2',
+          score: 0,
+          rack: p2Rack,
+          connected: true
+        };
+        room.status = 'active';
+        socket.join(cleanCode);
+        currentRoomCode = cleanCode;
+        currentPlayerRole = 'p2';
+
+        room.chat.push({
+          sender: 'Система',
+          text: `${room.p2.name} присоединился к игре! Игра началась.`,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        });
+
+        if (typeof callback === 'function') {
+          callback({
+            success: true,
+            code: cleanCode,
+            role: 'p2',
+            token: p2Token,
+            roomState: sanitizeRoomState(room, 'p2')
+          });
+        }
+        broadcastRoomState(room);
+        return;
+      }
+
+      // If role is spectator or room is full, allow joining as spectator
+      if (role === 'spectator') {
+        socket.join(cleanCode);
+        currentRoomCode = cleanCode;
+        currentPlayerRole = null;
+
+        room.chat.push({
+          sender: 'Система',
+          text: `${playerName || 'Зритель'} подключился к трансляции.`,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        });
+
+        if (typeof callback === 'function') {
+          callback({
+            success: true,
+            code: cleanCode,
+            role: 'spectator',
+            roomState: sanitizeRoomState(room, 'spectator')
+          });
+        }
+        broadcastRoomState(room);
+        return;
+      }
+
+      if (typeof callback === 'function') callback({ success: false, message: 'Комната уже заполнена' });
+    });
+
+    socket.on('make_move', ({ code, role, placedTiles, moveScore, word, breakdown }: { code: string; role: 'p1' | 'p2'; placedTiles: PlacedTile[]; moveScore: number; word: string; breakdown?: string }, callback) => {
+      const room = rooms.get(code);
+      if (!room) {
+        if (typeof callback === 'function') callback({ success: false, message: 'Сессия не найдена' });
+        return;
+      }
+
+      if (room.turn !== role) {
+        if (typeof callback === 'function') callback({ success: false, message: 'Сейчас не ваш ход' });
+        return;
+      }
+
+      if (room.status !== 'active') {
+        if (typeof callback === 'function') callback({ success: false, message: 'Партия уже завершена' });
+        return;
+      }
+
+      const player = role === 'p1' ? room.p1 : room.p2;
+      if (!player) return;
+
+      // Update board
+      for (const pt of placedTiles) {
+        room.board[pt.row][pt.col] = pt.tile;
+        // Remove from player's rack
+        player.rack = player.rack.filter(t => t.id !== pt.tile.id);
+      }
+
+      // Replenish rack from bag
+      const needed = 7 - player.rack.length;
+      if (needed > 0 && room.bag.length > 0) {
+        const drawn = room.bag.splice(0, Math.min(needed, room.bag.length));
+        player.rack.push(...drawn);
+      }
+
+      player.score += moveScore;
+
+      room.moveHistory.unshift({
+        player: player.name,
+        word: word.toUpperCase(),
+        points: moveScore,
+        breakdown,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      });
+
+      // Switch turn
+      room.passCount = 0;
+
+      // End rule: bag empty and a player emptied their rack
+      const finishedByBag = room.bag.length === 0 && (room.p1.rack.length === 0 || room.p2.rack.length === 0);
+      if (finishedByBag) {
+        finalizePvPGame(room);
+        if (typeof callback === 'function') callback({ success: true, finished: true });
+        return;
+      }
+
+      room.turn = role === 'p1' ? 'p2' : 'p1';
+
+      broadcastRoomState(room);
+
+      if (typeof callback === 'function') {
+        callback({ success: true });
+      }
+    });
+
+    socket.on('pass_turn', ({ code, role }: { code: string; role: 'p1' | 'p2' }, callback) => {
+      const room = rooms.get(code);
+      if (!room || room.turn !== role) return;
+      if (room.status !== 'active') return;
+
+      room.passCount += 1;
+
+      const player = role === 'p1' ? room.p1 : room.p2;
+
+      room.moveHistory.unshift({
+        player: player?.name || role,
+        word: 'Пасс',
+        points: 0,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      });
+
+      // End rule: 6 consecutive passes (3 rounds each player)
+      if (room.passCount >= 6) {
+        finalizePvPGame(room);
+        if (typeof callback === 'function') callback({ success: true, finished: true });
+        return;
+      }
+
+      room.turn = role === 'p1' ? 'p2' : 'p1';
+
+      broadcastRoomState(room);
+
+      if (typeof callback === 'function') callback({ success: true });
+    });
+
+    socket.on('swap_tiles', ({ code, role, tileIds }: { code: string; role: 'p1' | 'p2'; tileIds: string[] }, callback) => {
+      const room = rooms.get(code);
+      if (!room || room.turn !== role) return;
+      if (room.status !== 'active') return;
+
+      const player = role === 'p1' ? room.p1 : room.p2;
+      if (!player) return;
+
+      const swapped: TileData[] = [];
+      player.rack = player.rack.filter(t => {
+        if (tileIds.includes(t.id)) {
+          swapped.push(t);
+          return false;
+        }
+        return true;
+      });
+
+      // Put swapped back to bag
+      room.bag.push(...swapped);
+      // Shuffle bag
+      for (let i = room.bag.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [room.bag[i], room.bag[j]] = [room.bag[j], room.bag[i]];
+      }
+
+      // Draw new
+      const drawn = room.bag.splice(0, Math.min(swapped.length, room.bag.length));
+      player.rack.push(...drawn);
+
+      room.passCount = 0;
+      room.turn = role === 'p1' ? 'p2' : 'p1';
+
+      room.moveHistory.unshift({
+        player: player.name,
+        word: `Обмен (${swapped.length} ф.)`,
+        points: 0,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      });
+
+      broadcastRoomState(room);
+
+      if (typeof callback === 'function') callback({ success: true });
+    });
+
+    socket.on('chat_message', ({ code, text }: { code: string; text: string }) => {
+      const room = rooms.get(code);
+      if (!room || !text.trim()) return;
+
+      const player = socket.id === room.p1?.id ? room.p1 : socket.id === room.p2?.id ? room.p2 : null;
+      const senderName = player ? player.name : 'Зритель';
+
+      const msg: ChatMessage = {
+        sender: senderName,
+        text: text.trim(),
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      };
+
+      room.chat.push(msg);
+
+      io.to(code).emit('chat_update', room.chat);
+    });
+
+    socket.on('disconnect', () => {
+      if (currentRoomCode && currentPlayerRole) {
+        const room = rooms.get(currentRoomCode);
+        if (room) {
+          const player = currentPlayerRole === 'p1' ? room.p1 : room.p2;
+          if (player) {
+            player.connected = false;
+            room.chat.push({
+              sender: 'Система',
+              text: `${player.name} отключился. Если он не вернётся в течение ${RECONNECT_TIMEOUT_MS / 60000} мин, комната будет удалена.`,
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            });
+
+            broadcastRoomState(room);
+
+            // Auto-cleanup: if the player does not reconnect in time, delete the room.
+            const role = currentPlayerRole;
+            const existing = room.reconnectTimers[role];
+            if (existing) clearTimeout(existing);
+            room.reconnectTimers[role] = setTimeout(() => {
+              const stillRoom = rooms.get(room.code);
+              if (stillRoom) {
+                const p = role === 'p1' ? stillRoom.p1 : stillRoom.p2;
+                if (p && !p.connected) {
+                  rooms.delete(room.code);
+                }
+              }
+            }, RECONNECT_TIMEOUT_MS);
+          }
+        }
+      }
+    });
+  });
+
+  function sanitizeRoomState(room: Room, viewerRole: 'p1' | 'p2' | 'spectator') {
+    return {
+      code: room.code,
+      board: room.board,
+      bagCount: room.bag.length,
+      turn: room.turn,
+      status: room.status,
+      myRole: viewerRole,
+      myRack: viewerRole === 'p1' ? room.p1?.rack || [] : viewerRole === 'p2' ? room.p2?.rack || [] : [],
+      opponentRackCount: viewerRole === 'p1' ? room.p2?.rack.length || 0 : viewerRole === 'p2' ? room.p1?.rack.length || 0 : 0,
+      p1: room.p1 ? { name: room.p1.name, score: room.p1.score, connected: room.p1.connected } : null,
+      p2: room.p2 ? { name: room.p2.name, score: room.p2.score, connected: room.p2.connected } : null,
+      moveHistory: room.moveHistory,
+      chat: room.chat
+    };
+  }
+
+  function sumServerRack(rack: TileData[]): number {
+    return rack.reduce((sum, t) => sum + t.points, 0);
+  }
+
+  function finalizePvPGame(room: Room) {
+    if (room.status === 'finished' || !room.p1 || !room.p2) return;
+
+    // Apply the official end-game rule: subtract leftover tiles from each score.
+    room.p1.score -= sumServerRack(room.p1.rack);
+    room.p2.score -= sumServerRack(room.p2.rack);
+    room.status = 'finished';
+
+    const p1Score = room.p1.score;
+    const p2Score = room.p2.score;
+    const result = p1Score > p2Score ? 'win' : p1Score < p2Score ? 'loss' : 'draw';
+    room.winner = p1Score > p2Score ? room.p1.name : p1Score < p2Score ? room.p2.name : 'Ничья';
+
+    appendGameResult({
+      mode: 'pvp',
+      myName: room.p1.name,
+      oppName: room.p2.name,
+      myScore: p1Score,
+      oppScore: p2Score,
+      result
+    });
+
+    room.moveHistory.unshift({
+      player: 'Система',
+      word: 'Конец игры',
+      points: 0,
+      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    });
+
+    room.chat.push({
+      sender: 'Система',
+      text: `Партия завершена. ${room.winner === 'Ничья' ? 'Ничья!' : `Победил: ${room.winner}`} Счёт: ${room.p1.name} ${p1Score} — ${room.p2.name} ${p2Score}.`,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    });
+
+    broadcastRoomState(room);
+  }
+
+  // Vite middleware for development
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa'
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server & Socket.io running on http://localhost:${PORT}`);
+  });
+}
+
+startServer();

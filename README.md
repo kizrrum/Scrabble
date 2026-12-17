@@ -84,14 +84,20 @@ pm2 save
 Обновление после изменений в репозитории:
 
 ```bash
-git pull
+git pull origin main
 npm ci
 npm run build
 pm2 restart scrabble
 sleep 4 && curl -fsS http://localhost:3002/api/health
 ```
 
-> При обновлении из репозитория, который лежит не на вашем аккаунте root, git может
+> `git pull origin main` работает всегда. Если ветка уже настроена на `origin/main`,
+> достаточно `git pull`. Настроить один раз:
+> ```bash
+> git branch --set-upstream-to=origin/main main
+> ```
+
+> Если репозиторий лежит не под вашим пользователем (например, от `root`), git может
 > пожаловаться на «dubious ownership». Один раз выполните:
 > ```bash
 > git config --global --add safe.directory /path/to/scrabble

@@ -16,7 +16,7 @@
 
 - **Node.js 20+** и npm.
 
-## Простейший запуск
+## Простейший запуск (режим разработки)
 
 ```bash
 npm install
@@ -25,12 +25,53 @@ npm run dev
 
 Откройте **http://localhost:3002**.
 
-## Продакшн-сборка
+## Продакшн-запуск
+
+Собрать фронтенд (Vite) и сервер (esbuild → `dist/`), затем запустить:
 
 ```bash
+npm install
 npm run build
-npm start
+npm start          # раздаёт собранный фронтенд из ./dist
 ```
+
+Или одной командой (сборка + запуск):
+
+```bash
+npm run serve
+```
+
+## Развёртывание на сервере (pm2)
+
+Репозиторий содержит готовый конфиг `ecosystem.config.cjs`:
+
+```bash
+git clone https://github.com/kizrrum/Scrabble.git scrabble
+cd scrabble
+npm ci
+npm run build
+pm2 start ecosystem.config.cjs
+pm2 save
+```
+
+Обновление после `git pull`:
+
+```bash
+git pull
+npm ci
+npm run build
+pm2 restart scrabble
+```
+
+## Переменные окружения
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `PORT` | `3002` | Порт, на котором слушает сервер |
+| `NODE_ENV` | — | `production` → раздача собранного `./dist`; иначе — Vite dev-сервер |
+
+Пример: `PORT=8080 NODE_ENV=production npm start`. Скрипт `npm start` уже включает
+флаг `--prod`, поэтому production-режим включается и без переменных.
 
 ## Игра по сети (PvP)
 
@@ -45,9 +86,10 @@ npm start
 
 | Команда | Действие |
 |---|---|
-| `npm run dev` | Запуск сервера разработки (Express + Vite + Socket.io) на порту 3002 |
+| `npm run dev` | Сервер разработки (Express + Vite + Socket.io), порт 3002 |
 | `npm run build` | Сборка фронтенда (Vite) и сервера (esbuild → `dist/server.cjs`) |
-| `npm start` | Запуск собранного сервера из `dist/` |
+| `npm start` | Запуск собранного сервера из `dist/` (production) |
+| `npm run serve` | `build` + `start` одной командой |
 | `npm run lint` | Проверка типов (`tsc --noEmit`) |
 
 ## Структура проекта
@@ -59,6 +101,7 @@ src/                 # React-приложение (Vite + TypeScript)
   dictionary/        # GADDAG-словарь и список русских слов
   utils/             # игровая логика, статистика, автотесты
 server.ts            # Express + Socket.io + определение сетевого IP
+ecosystem.config.cjs # Конфиг pm2 для production-развёртывания
 index.html           # точка входа для Vite
 ```
 

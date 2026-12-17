@@ -5,7 +5,6 @@ import os from 'os';
 import fs from 'fs';
 import { execSync } from 'child_process';
 import { Server, Socket } from 'socket.io';
-import { createServer as createViteServer } from 'vite';
 
 const VIRTUAL_ADAPTER_RE = /amnezia|vethernet|virtual|loopback|vbox|vmware|wsl|docker|vpn|tailscale|zerotier|локальной/i;
 
@@ -233,7 +232,7 @@ async function startServer() {
     cors: { origin: '*' }
   });
 
-  const PORT = 3002;
+  const PORT = Number(process.env.PORT) || 3002;
 
   app.use(express.json());
 
@@ -855,19 +854,28 @@ async function startServer() {
     broadcastRoomState(room);
   }
 
-  // Vite middleware for development
-  if (process.env.NODE_ENV !== 'production') {
+  // Serve the app: in production we serve the built frontend from ./dist,
+  // otherwise we mount Vite in middleware mode for live development.
+  const distPath = path.join(process.cwd(), 'dist');
+  const distIndex = path.join(distPath, 'index.html');
+  const isProduction = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+
+  if (isProduction) {
+    if (!fs.existsSync(distIndex)) {
+      console.error('❌ dist/index.html не найден. Сначала соберите проект: npm run build (или запустите npm run dev).');
+      process.exit(1);
+    }
+    app.use(express.static(distPath));
+    app.get('*', (req, res) => {
+      res.sendFile(distIndex);
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa'
     });
     app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {

@@ -5,10 +5,14 @@
   "description": "Эрудит (русский Scrabble) — одиночная игра против ИИ и онлайн PvP по локальной сети",
   "license": "GPL-3.0",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
-    "start": "node dist/server.cjs",
+    "start": "node dist/server.cjs --prod",
+    "serve": "npm run build && npm start",
     "clean": "rm -rf dist server.cjs",
     "lint": "tsc --noEmit"
   },

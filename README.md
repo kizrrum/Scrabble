@@ -57,16 +57,32 @@ npm run serve
 ## Требования
 
 - **Node.js 20.19+ или 22.12+** (зафиксировано в `.nvmrc` и `package.json → engines`) и npm.
-- Linux / macOS / Windows.
-  - **Ubuntu, Debian, CentOS Stream / 8 / 9, Fedora, macOS, Windows** — Node ставится обычным
-    способом (nvm, официальный установщик, `dnf module install nodejs:22`).
-  - **CentOS 7** — системный Node слишком старый, поставьте свежий Node из NodeSource:
+- Linux / macOS / Windows. Сначала определите систему:
+  ```bash
+  cat /etc/os-release
+  ```
+  - **Debian / Ubuntu:**
+    ```bash
+    curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+    sudo apt-get install -y nodejs
+    ```
+  - **RHEL / CentOS / Fedora:**
     ```bash
     curl -fsSL https://rpm.nodesource.com/setup_22.x | sudo bash -
     sudo yum install -y nodejs
     ```
+  - **Без root (nvm):**
+    ```bash
+    curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
+    source ~/.nvm/nvm.sh && nvm install 22 && nvm alias default 22
+    ```
+  - **macOS / Windows** — официальный установщик или nvm.
+  - Если версия ниже требуемой, при установке будет предупреждение `EBADENGINE` —
+    это **не ошибка**, сборка проходит. Подробнее — в [DEPLOY.md](DEPLOY.md).
 
 ## Развёртывание на сервере (pm2)
+
+> 📋 Пошаговая шпаргалка по развёртыванию и обновлению — в [DEPLOY.md](DEPLOY.md).
 
 Репозиторий содержит готовый конфиг `ecosystem.config.cjs`. На сервере:
 
@@ -129,8 +145,9 @@ PORT=8080 npm start
 | `curl` к серверу сразу после старта не отвечает | Дайте 3–5 секунд после запуска, затем `curl http://localhost:3002/api/health`. |
 | `pm2 status` показывает `online`, но сайт недоступен | Смотрите лог: `pm2 logs scrabble --lines 50`. Строка `[erudit] ... PORT=3002 dist=true` покажет конфигурацию. |
 | `EADDRINUSE` (порт занят) | Освободите порт: `pm2 delete scrabble; fuser -k 3002/tcp`, затем запустите снова. |
-| `EBADENGINE` при `npm ci` | Обновите Node до 22.12+ (или 20.19+). Проверьте: `node -v`. |
+| `EBADENGINE` при `npm ci` | Это **предупреждение**, а не ошибка — сборка проходит. Чтобы убрать, обновите Node до 22.12+ (20.19+): [DEPLOY.md → Node.js](DEPLOY.md#3-nodejs-требования-и-обновление). |
 | `git pull` ругается на «dubious ownership» | `git config --global --add safe.directory /path/to/scrabble`. |
+| `There is no tracking information for the current branch` | `git pull origin main` (работает всегда) или один раз `git branch --set-upstream-to=origin/main main`. |
 | Устройства в разных сетях или через VPN | PvP рассчитан на **одну локальную сеть**. |
 
 ## Полезные скрипты
@@ -154,6 +171,7 @@ src/                 # React-приложение (Vite + TypeScript)
   utils/             # игровая логика, статистика, автотесты
 server.ts            # Express + Socket.io + определение сетевого IP
 ecosystem.config.cjs # Конфиг pm2 для production-развёртывания
+DEPLOY.md            # Шпаргалка по развёртыванию и обновлению
 .github/workflows/   # CI: сборка и smoke-тест на Linux (Node 20 / 22)
 .nvmrc               # Рекомендуемая версия Node
 index.html           # точка входа для Vite

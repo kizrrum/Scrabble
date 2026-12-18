@@ -112,6 +112,7 @@ export interface PvPRoomState {
   opponentRackCount: number;
   p1: { name: string; score: number; connected: boolean } | null;
   p2: { name: string; score: number; connected: boolean } | null;
+  hints?: { p1: number; p2: number };
   moveHistory: Array<{ player: string; word: string; points: number; time: string; breakdown?: string }>;
   chat: ChatMessage[];
 }

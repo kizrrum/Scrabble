@@ -1,6 +1,7 @@
 import { TestResult, TestSuiteSummary, PlacedTile, Tile, BoardCell } from '../types';
 import { defaultDictionary } from '../dictionary/gaddag';
 import { createEmptyBoard, validateMove, findBestMoveForAI, computeFinalScores, determineGameEnd, sumRackPoints } from './gameLogic';
+import { formatHintChatNotice, formatHintBreakdown } from './hintUtils';
 import { buildLetterBag, RUSSIAN_LETTERS } from '../constants/letters';
 
 export function runAllTests(): TestSuiteSummary {
@@ -48,6 +49,9 @@ export function runAllTests(): TestSuiteSummary {
 
   // Test 14: Endgame & Final Scoring
   results.push(testFinalScoring());
+
+  // Test 15: Hint Usage Recording
+  results.push(testHintRecording());
 
   const endTime = performance.now();
   const totalDuration = Math.round(endTime - startTime);
@@ -703,6 +707,55 @@ function testFinalScoring(): TestResult {
     id: 'test-14',
     name: '14. Финал партии и итоговый подсчёт (Endgame & Final Scoring)',
     description: 'Проверка условий окончания игры (пустой мешок, 3 паса подряд) и честного вычета оставшихся фишек из счёта игроков.',
+    passed,
+    durationMs: Math.round(performance.now() - start),
+    details
+  };
+}
+
+function testHintRecording(): TestResult {
+  const start = performance.now();
+  const details: string[] = [];
+  let passed = true;
+
+  // Системное сообщение о подсказке для чата PvP.
+  const notice = formatHintChatNotice('Игрок 1', 2);
+  if (notice === '💡 Игрок 1 использовал подсказку (2).') {
+    details.push(`✓ Системное сообщение о подсказке сформировано: "${notice}"`);
+  } else {
+    details.push(`✗ Неверное системное сообщение: "${notice}"`);
+    passed = false;
+  }
+
+  // Пустое имя и некорректный счётчик не должны ломать форматирование.
+  if (formatHintChatNotice('   ', 0) === '💡 Игрок использовал подсказку (1).') {
+    details.push(`✓ Пустое имя и нулевой счётчик безопасно нормализованы.`);
+  } else {
+    details.push(`✗ Нормализация имени/счётчика не сработала: "${formatHintChatNotice('   ', 0)}"`);
+    passed = false;
+  }
+
+  // Отчёт для истории ходов: с найденным словом и без него.
+  const withWord = formatHintBreakdown('кот', 12, 1);
+  if (withWord === 'Подсказка №1: предложен ход «КОТ» на 12 очков') {
+    details.push(`✓ Отчёт для истории ходов: "${withWord}"`);
+  } else {
+    details.push(`✗ Неверный отчёт для истории ходов: "${withWord}"`);
+    passed = false;
+  }
+
+  const withoutWord = formatHintBreakdown('', 0, 3);
+  if (withoutWord === 'Подсказка №3') {
+    details.push(`✓ Отчёт без слова корректен: "${withoutWord}"`);
+  } else {
+    details.push(`✗ Неверный отчёт без слова: "${withoutWord}"`);
+    passed = false;
+  }
+
+  return {
+    id: 'test-15',
+    name: '15. Фиксация использования подсказки (Hint Recording)',
+    description: 'Проверка форматирования системного сообщения о подсказке и записи в историю ходов (с найденным словом и без него).',
     passed,
     durationMs: Math.round(performance.now() - start),
     details

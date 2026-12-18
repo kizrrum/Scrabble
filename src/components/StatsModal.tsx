@@ -163,6 +163,13 @@ export const StatsModal: React.FC<StatsModalProps> = ({ isOpen, onClose }) => {
                   {stats.totalPointsScored}
                 </span>
               </div>
+
+              <div className="flex justify-between items-center p-2.5 bg-amber-900/40 rounded-lg border border-amber-800/40">
+                <span className="text-amber-200/80">Подсказок использовано:</span>
+                <span className="font-bold text-amber-100 font-mono">
+                  {stats.hintsUsed || 0}
+                </span>
+              </div>
             </div>
           </div>
 

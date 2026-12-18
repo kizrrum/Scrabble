@@ -5,6 +5,7 @@ import os from 'os';
 import fs from 'fs';
 import { execSync } from 'child_process';
 import { Server, Socket } from 'socket.io';
+import { formatHintChatNotice, formatHintBreakdown } from './src/utils/hintUtils';
 
 const VIRTUAL_ADAPTER_RE = /amnezia|vethernet|virtual|loopback|vbox|vmware|wsl|docker|vpn|tailscale|zerotier|локальной/i;
 
@@ -43,6 +44,7 @@ interface Player {
   score: number;
   rack: TileData[];
   connected: boolean;
+  hints: number; // сколько раз игрок использовал подсказку
 }
 
 interface ChatMessage {
@@ -64,6 +66,7 @@ interface Room {
   status: 'waiting' | 'active' | 'finished';
   winner?: string;
   passCount: number;
+  hintTurn: 'p1' | 'p2' | null; // кто уже использовал подсказку в текущем ходу
   reconnectTimers: Record<string, NodeJS.Timeout>;
 }
 
@@ -463,13 +466,15 @@ async function startServer() {
           name: playerName || 'Игрок 1',
           score: 0,
           rack: p1Rack,
-          connected: true
+          connected: true,
+          hints: 0
         },
         p2: null,
         moveHistory: [],
         chat: [{ sender: 'Система', text: `Комната ${code} создана. Ожидание соперника...`, timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }],
         status: 'waiting',
         passCount: 0,
+        hintTurn: null,
         reconnectTimers: {}
       };
 
@@ -575,7 +580,8 @@ async function startServer() {
           name: playerName || 'Игрок 2',
           score: 0,
           rack: p2Rack,
-          connected: true
+          connected: true,
+          hints: 0
         };
         room.status = 'active';
         socket.join(cleanCode);
@@ -701,6 +707,7 @@ async function startServer() {
       }
 
       room.turn = role === 'p1' ? 'p2' : 'p1';
+      room.hintTurn = null;
 
       broadcastRoomState(room);
 
@@ -733,6 +740,7 @@ async function startServer() {
       }
 
       room.turn = role === 'p1' ? 'p2' : 'p1';
+      room.hintTurn = null;
 
       broadcastRoomState(room);
 
@@ -776,6 +784,7 @@ async function startServer() {
 
       room.passCount = 0;
       room.turn = role === 'p1' ? 'p2' : 'p1';
+      room.hintTurn = null;
 
       room.moveHistory.unshift({
         player: player.name,
@@ -787,6 +796,56 @@ async function startServer() {
       broadcastRoomState(room);
 
       if (typeof callback === 'function') callback({ success: true });
+    });
+
+    // Фиксация использования подсказки: увеличиваем счётчик игрока, пишем
+    // системное сообщение в чат (его видят соперник и зрители) и запись в
+    // историю ходов — чтобы факт подсказки нельзя было скрыть.
+    safeOn('hint_used', ({ code, role, word, score }: { code: string; role: 'p1' | 'p2'; word?: string; score?: number } = {} as any, callback?: Function) => {
+      const room = rooms.get(code);
+      if (!room || room.status !== 'active' || room.turn !== role) {
+        if (typeof callback === 'function') callback({ success: false });
+        return;
+      }
+
+      const player = role === 'p1' ? room.p1 : room.p2;
+      if (!player) {
+        if (typeof callback === 'function') callback({ success: false });
+        return;
+      }
+
+      // Один раз за ход: повторные нажатия «Подсказка» не увеличивают счётчик,
+      // даже если запрос отправлен в обход интерфейса.
+      if (room.hintTurn === role) {
+        if (typeof callback === 'function') callback({ success: true, hints: player.hints, duplicate: true });
+        return;
+      }
+
+      player.hints += 1;
+      room.hintTurn = role;
+
+      const safeWord = typeof word === 'string' && word.trim() ? word.trim().toUpperCase() : '';
+      const safeScore = Number.isFinite(score) ? Number(score) : 0;
+      const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+      room.chat.push({
+        sender: 'Система',
+        text: formatHintChatNotice(player.name, player.hints),
+        timestamp
+      });
+
+      room.moveHistory.unshift({
+        player: player.name,
+        word: 'Подсказка',
+        points: 0,
+        breakdown: formatHintBreakdown(safeWord, safeScore, player.hints),
+        time: timestamp
+      });
+
+      io.to(room.code).emit('chat_update', room.chat);
+      broadcastRoomState(room);
+
+      if (typeof callback === 'function') callback({ success: true, hints: player.hints });
     });
 
     safeOn('chat_message', ({ code, text }: { code: string; text: string } = {} as any) => {
@@ -853,6 +912,7 @@ async function startServer() {
       opponentRackCount: viewerRole === 'p1' ? room.p2?.rack.length || 0 : viewerRole === 'p2' ? room.p1?.rack.length || 0 : 0,
       p1: room.p1 ? { name: room.p1.name, score: room.p1.score, connected: room.p1.connected } : null,
       p2: room.p2 ? { name: room.p2.name, score: room.p2.score, connected: room.p2.connected } : null,
+      hints: { p1: room.p1?.hints ?? 0, p2: room.p2?.hints ?? 0 },
       moveHistory: room.moveHistory,
       chat: room.chat
     };

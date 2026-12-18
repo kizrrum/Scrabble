@@ -8,6 +8,7 @@ export interface GameStats {
   totalPointsScored: number;
   bestWord: { word: string; score: number } | null;
   longestWord: string;
+  hintsUsed: number;
   recentGames: Array<{
     id: string;
     date: string;
@@ -26,7 +27,11 @@ export function getGameStats(): GameStats {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.gamesPlayed === 'number') {
-        return parsed;
+        // Миграция старых сохранений: поле hintsUsed появилось позже.
+        return {
+          ...parsed,
+          hintsUsed: typeof parsed.hintsUsed === 'number' ? parsed.hintsUsed : 0,
+        } as GameStats;
       }
     }
   } catch (e) {
@@ -44,7 +49,17 @@ export function getGameStats(): GameStats {
     bestWord: null,
     longestWord: '',
     recentGames: [],
+    hintsUsed: 0,
   };
+}
+
+// Фиксируем каждое использование подсказки (один раз за ход — дедуп на стороне UI).
+export function recordHintUsed() {
+  const stats = getGameStats();
+  stats.hintsUsed = (typeof stats.hintsUsed === 'number' ? stats.hintsUsed : 0) + 1;
+  try {
+    localStorage.setItem(STATS_KEY, JSON.stringify(stats));
+  } catch (e) {}
 }
 
 export function recordWordStats(words: string[], points: number) {
@@ -118,6 +133,7 @@ export function resetGameStats(): GameStats {
     bestWord: null,
     longestWord: '',
     recentGames: [],
+    hintsUsed: 0,
   };
   try {
     localStorage.setItem(STATS_KEY, JSON.stringify(fresh));

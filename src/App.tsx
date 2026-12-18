@@ -11,7 +11,7 @@ import { RulesModal } from './components/RulesModal';
 import { PvPModal } from './components/PvPModal';
 import { StatsModal } from './components/StatsModal';
 import { Toast, ToastMessage } from './components/Toast';
-import { recordWordStats, recordGameResult } from './utils/statsStorage';
+import { recordWordStats, recordGameResult, recordHintUsed } from './utils/statsStorage';
 
 import {
   BoardCell,
@@ -31,6 +31,7 @@ import {
 } from './utils/gameLogic';
 import { buildLetterBag } from './constants/letters';
 import { defaultDictionary } from './dictionary/gaddag';
+import { formatHintBreakdown } from './utils/hintUtils';
 
 const SAVE_KEY = 'erudit_saved_game_v1';
 
@@ -132,6 +133,8 @@ export default function App() {
   const [selectedBoardPos, setSelectedBoardPos] = useState<{ row: number; col: number } | null>(null);
   const [placedTiles, setPlacedTiles] = useState<PlacedTile[]>([]);
   const [hintCells, setHintCells] = useState<{ row: number; col: number }[]>([]);
+  // Факт подсказки фиксируется один раз за ход (см. handleGetHint).
+  const hintUsedThisTurnRef = useRef<boolean>(false);
 
   // Game over state
   const [gameOver, setGameOver] = useState<boolean>(initialSingleState.gameOver);
@@ -185,6 +188,9 @@ export default function App() {
 
       const isTurnMyTurn = !isSpectator && myState.turn === myState.myRole;
       setCurrentPlayer(isTurnMyTurn ? 'human' : 'ai');
+      // В PvP ход приходит от сервера — сбрасываем разрешение на подсказку,
+      // когда ход снова наш.
+      if (isTurnMyTurn) hintUsedThisTurnRef.current = false;
 
       // The server finalizes the game (all tiles played or 6 passes in a row).
       // Behave exactly like the single-player game-over: show the winner and
@@ -288,6 +294,7 @@ export default function App() {
 
   // Initialize Single Player Game
   const startNewGame = () => {
+    hintUsedThisTurnRef.current = false;
     if (mode === 'pvp') {
       socketRef.current?.emit('create_room', { playerName: localStorage.getItem('erudit_player_name') || 'Игрок 1' });
       showToast('Создана новая PvP комната.', 'info');
@@ -426,6 +433,8 @@ export default function App() {
   };
 
   const switchTurn = () => {
+    // Новый ход — снова можно один раз воспользоваться подсказкой.
+    hintUsedThisTurnRef.current = false;
     setCurrentPlayer(prev => (prev === 'human' ? 'ai' : 'human'));
   };
 
@@ -715,6 +724,7 @@ export default function App() {
     setSelectedTile(null);
     setHintCells([]);
     setConsecutivePasses(0); // Reset consecutive passes on valid move
+    hintUsedThisTurnRef.current = false;
 
     const mainWordStr = result.wordsFormed.join(', ');
     const breakdownStr = result.breakdownDetails?.join(' | ') || '';
@@ -841,6 +851,41 @@ export default function App() {
       `💡 Подсказка: Вы можете выложить "${best.word.toUpperCase()}" на ${best.score} очков!`,
       'info'
     );
+
+    // Повторные нажатия в рамках одного хода только обновляют подсветку — факт
+    // подсказки фиксируется один раз за ход, чтобы не раздувать счётчик и чат.
+    if (hintUsedThisTurnRef.current) return;
+    hintUsedThisTurnRef.current = true;
+
+    // Локальная статистика игрока (localStorage).
+    recordHintUsed();
+
+    const hintedWord = best.word.toUpperCase();
+    const hintScore = best.score;
+
+    if (mode === 'pvp') {
+      if (!pvpState || !socketRef.current) return;
+      socketRef.current.emit('hint_used', {
+        code: pvpState.code,
+        role: pvpState.myRole,
+        word: hintedWord,
+        score: hintScore
+      });
+      showToast('💡 Подсказка зафиксирована — её увидят соперник и зрители.', 'warning');
+      return;
+    }
+
+    setSingleMoveHistory(prev => [
+      {
+        player: 'Вы',
+        word: 'Подсказка',
+        points: 0,
+        breakdown: formatHintBreakdown(hintedWord, hintScore),
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      },
+      ...prev
+    ]);
+    showToast('💡 Факт использования подсказки зафиксирован в истории.', 'warning');
   };
 
   const isMyTurn = mode === 'single' ? currentPlayer === 'human' : pvpState?.turn === pvpState?.myRole;

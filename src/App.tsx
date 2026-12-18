@@ -21,6 +21,7 @@ import {
   GameMode,
   PvPRoomState,
   ActiveRoomInfo,
+  ChatMessage,
 } from './types';
 import {
   createEmptyBoard,
@@ -33,7 +34,7 @@ import {
 import { buildLetterBag } from './constants/letters';
 import { defaultDictionary } from './dictionary/gaddag';
 import { formatHintBreakdown } from './utils/hintUtils';
-import { diffFlashRoomCodes } from './utils/roomUtils';
+import { diffFlashRoomCodes, newChatMessages, countUnreadFromOthers, lastUnreadSender, formatChatToast } from './utils/roomUtils';
 
 const SAVE_KEY = 'erudit_saved_game_v1';
 
@@ -137,6 +138,12 @@ export default function App() {
   const activeRoomsRef = useRef<ActiveRoomInfo[]>([]);
   const modeRef = useRef<GameMode>('single');
 
+  // Непрочитанные сообщения чата комнаты (бейдж-счётчик на кнопке PvP + тост).
+  const [unreadChatCount, setUnreadChatCount] = useState<number>(0);
+  const isPvPOpenRef = useRef<boolean>(false);
+  const myNameRef = useRef<string>('');
+  const lastSeenChatLenRef = useRef<number>(0);
+
   // Board interaction state
   const [selectedTile, setSelectedTile] = useState<Tile | null>(null);
   const [selectedBoardPos, setSelectedBoardPos] = useState<{ row: number; col: number } | null>(null);
@@ -167,6 +174,25 @@ export default function App() {
     }, 3500);
   };
 
+  // Единая точка учёта входящих сообщений чата. Вызывается как из chat_update,
+  // так и из room_state_update (сервер шлёт chat в обоих) — поэтому важно
+  // запоминать длину ленты (lastSeenChatLenRef), иначе счётчик удвоится.
+  // Счётчик и тост поднимаются только в PvP при закрытой модалке.
+  const trackIncomingChat = (chat: ChatMessage[] | undefined) => {
+    if (!Array.isArray(chat)) return;
+    const fresh = newChatMessages(lastSeenChatLenRef.current, chat);
+    lastSeenChatLenRef.current = chat.length;
+    if (fresh.length === 0) return;
+
+    if (modeRef.current === 'pvp' && !isPvPOpenRef.current) {
+      const incoming = countUnreadFromOthers(fresh, myNameRef.current);
+      if (incoming > 0) {
+        setUnreadChatCount(prev => prev + incoming);
+        showToast(formatChatToast(lastUnreadSender(fresh, myNameRef.current)), 'info');
+      }
+    }
+  };
+
   // Socket.io initialization
   useEffect(() => {
     const socket = io();
@@ -185,6 +211,7 @@ export default function App() {
       setPvpState(myState);
       setBoard(myState.board);
       setHumanRack(myState.myRack);
+      trackIncomingChat(myState.chat);
 
       const isSpectator = myState.myRole === 'spectator';
       const p1Score = myState.p1?.score || 0;
@@ -242,6 +269,7 @@ export default function App() {
 
     socket.on('chat_update', (chatHistory) => {
       setPvpState(prev => prev ? { ...prev, chat: chatHistory } : null);
+      trackIncomingChat(chatHistory);
     });
 
     // Список PvP-комнат приходит push-ом от сервера. В одиночном режиме это
@@ -255,12 +283,11 @@ export default function App() {
       activeRoomsRef.current = next;
       setActiveRooms(next);
 
-      if (brandNew.length > 0) {
+      // Индикатор новых комнат — только в одиночном режиме. В PvP мы уже в
+      // комнате, и своя же комната не должна поднимать мигание/бейдж.
+      if (brandNew.length > 0 && modeRef.current === 'single') {
         setHasNewRoom(true);
-        // Сообщаем игроку в одиночном режиме, что появилась комната для просмотра.
-        if (modeRef.current === 'single') {
-          showToast(`🆕 Создана PvP комната ${brandNew[0]} — можно посмотреть!`, 'info');
-        }
+        showToast(`🆕 Создана PvP комната ${brandNew[0]} — можно посмотреть!`, 'info');
       }
 
       for (const room of next) {
@@ -344,11 +371,9 @@ export default function App() {
             const brandNew = flashed.filter(code => !knownRoomCodesRef.current.has(code));
             activeRoomsRef.current = next;
             setActiveRooms(next);
-            if (brandNew.length > 0) {
+            if (brandNew.length > 0 && modeRef.current === 'single') {
               setHasNewRoom(true);
-              if (modeRef.current === 'single') {
-                showToast(`🆕 Создана PvP комната ${brandNew[0]} — можно посмотреть!`, 'info');
-              }
+              showToast(`🆕 Создана PvP комната ${brandNew[0]} — можно посмотреть!`, 'info');
             }
             for (const room of next) knownRoomCodesRef.current.add(room.code);
           }
@@ -377,6 +402,33 @@ export default function App() {
       for (const room of activeRoomsRef.current) knownRoomCodesRef.current.add(room.code);
     }
   }, [isPvPOpen]);
+
+  // Синхронизируем ref-ы, читаемые обработчиками сокета без ре-подписки.
+  useEffect(() => {
+    isPvPOpenRef.current = isPvPOpen;
+    // Игрок открыл модалку — чат прочитан: счётчик непрочитанных сбрасывается.
+    if (isPvPOpen) {
+      setUnreadChatCount(0);
+      lastSeenChatLenRef.current = pvpState?.chat?.length ?? lastSeenChatLenRef.current;
+    }
+  }, [isPvPOpen]);
+
+  // Имя игрока в текущей комнате нужно, чтобы не считать свои сообщения входящими.
+  useEffect(() => {
+    if (mode === 'pvp' && pvpState) {
+      // У зрителя нет своего имени в комнате — считаем входящими сообщения обоих.
+      myNameRef.current = pvpState.myRole === 'spectator'
+        ? ''
+        : (pvpState.myRole === 'p1' ? pvpState.p1?.name : pvpState.p2?.name) || '';
+      // Новая комната/смена комнаты — лента начинается заново.
+      if (lastSeenChatLenRef.current > (pvpState.chat?.length ?? 0)) {
+        lastSeenChatLenRef.current = 0;
+      }
+    } else {
+      myNameRef.current = '';
+      lastSeenChatLenRef.current = 0;
+    }
+  }, [mode, pvpState]);
 
   // Initialize Single Player Game
   const startNewGame = () => {
@@ -984,6 +1036,7 @@ export default function App() {
         pvpCode={pvpState?.code}
         activeRoomsCount={activeRooms.length}
         hasNewRoom={hasNewRoom}
+        unreadChatCount={unreadChatCount}
         onOpenPvPModal={() => setIsPvPOpen(true)}
         onOpenStats={() => setIsStatsOpen(true)}
         onOpenTests={() => setIsTestsOpen(true)}

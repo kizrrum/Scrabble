@@ -1,13 +1,14 @@
 import React from 'react';
 import { Play, HelpCircle, BookOpen, FlaskConical, RotateCcw, Users, BarChart3 } from 'lucide-react';
 import { GameMode } from '../types';
-import { formatRoomsBadge } from '../utils/roomUtils';
+import { formatRoomsBadge, formatUnreadBadge } from '../utils/roomUtils';
 
 interface HeaderProps {
   mode: GameMode;
   pvpCode?: string;
   activeRoomsCount?: number;
   hasNewRoom?: boolean;
+  unreadChatCount?: number;
   onOpenPvPModal: () => void;
   onOpenStats: () => void;
   onOpenTests: () => void;
@@ -21,6 +22,7 @@ export const Header: React.FC<HeaderProps> = ({
   pvpCode,
   activeRoomsCount = 0,
   hasNewRoom = false,
+  unreadChatCount = 0,
   onOpenPvPModal,
   onOpenStats,
   onOpenTests,
@@ -28,10 +30,13 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenRules,
   onNewGame,
 }) => {
-  // Мигаем, когда появилась новая/полная комната (в любом режиме), либо когда
-  // мы уже в PvP-комнате.
-  const shouldFlash = hasNewRoom || mode === 'pvp';
-  const pvpButtonLabel = mode === 'pvp'
+  // Пульсация — только как сигнал «есть что-то новое»: новая комната
+  // (в одиночном режиме) или непрочитанные сообщения соперника в PvP.
+  // В PvP кнопка без новостей просто выделена янтарным, не мигает.
+  const hasUnreadChat = unreadChatCount > 0;
+  const shouldFlash = hasNewRoom || hasUnreadChat;
+  const isPvPActive = mode === 'pvp';
+  const pvpButtonLabel = isPvPActive
     ? `PvP (${pvpCode || 'Комната'})`
     : formatRoomsBadge(activeRoomsCount);
   return (
@@ -73,13 +78,15 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             onClick={onOpenPvPModal}
             className={`relative flex items-center gap-1.5 px-2.5 lg:px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow border transition-all active:scale-95 ${
-              shouldFlash
-                ? 'bg-amber-600 text-white border-amber-400 animate-pulse'
+              isPvPActive || shouldFlash
+                ? 'bg-amber-600 text-white border-amber-400'
                 : 'bg-emerald-900/80 hover:bg-emerald-800 text-emerald-100 border-emerald-700/60'
-            } ${hasNewRoom && mode === 'single' ? 'ring-2 ring-amber-400 ring-offset-1 ring-offset-emerald-950' : ''}`}
+            } ${shouldFlash ? 'animate-pulse' : ''} ${hasNewRoom && mode === 'single' ? 'ring-2 ring-amber-400 ring-offset-1 ring-offset-emerald-950' : ''}`}
             title={
-              mode === 'pvp'
-                ? 'Сетевой PvP режим'
+              isPvPActive
+                ? hasUnreadChat
+                  ? `${unreadChatCount} новых сообщений в чате комнаты`
+                  : 'Сетевой PvP режим'
                 : activeRoomsCount > 0
                 ? `Активных PvP-комнат: ${activeRoomsCount}. Нажмите, чтобы посмотреть или подключиться`
                 : 'Сетевой PvP режим'
@@ -88,10 +95,20 @@ export const Header: React.FC<HeaderProps> = ({
             <Users className="w-4 h-4 text-amber-300" />
             <span className="hidden lg:inline">{pvpButtonLabel}</span>
 
-            {/* Индикатор: пульсирующая точка со счётчиком комнат */}
+            {/* Бейдж новых PvP-комнат (в одиночном режиме) */}
             {hasNewRoom && mode === 'single' && (
               <span className="absolute -top-1.5 -right-1.5 flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-emerald-950 text-[10px] font-black border-2 border-emerald-950 animate-pulse">
                 {activeRoomsCount > 0 ? activeRoomsCount : '!'}
+              </span>
+            )}
+
+            {/* Бейдж непрочитанных сообщений чата (в PvP, как в мессенджерах) */}
+            {hasUnreadChat && formatUnreadBadge(unreadChatCount) && (
+              <span
+                className="absolute -top-1.5 -right-1.5 flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-sky-500 text-white text-[10px] font-black border-2 border-emerald-950 animate-pulse"
+                title={`${unreadChatCount} новых сообщений в чате комнаты`}
+              >
+                {formatUnreadBadge(unreadChatCount)}
               </span>
             )}
           </button>

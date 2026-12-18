@@ -2,8 +2,8 @@ import { TestResult, TestSuiteSummary, PlacedTile, Tile, BoardCell } from '../ty
 import { defaultDictionary } from '../dictionary/gaddag';
 import { createEmptyBoard, validateMove, findBestMoveForAI, computeFinalScores, determineGameEnd, sumRackPoints } from './gameLogic';
 import { formatHintChatNotice, formatHintBreakdown } from './hintUtils';
-import { diffNewRoomCodes, diffFlashRoomCodes, isSpectatable, hasSpectatableRooms, formatRoomsBadge } from './roomUtils';
-import { ActiveRoomInfo } from '../types';
+import { diffNewRoomCodes, diffFlashRoomCodes, isSpectatable, hasSpectatableRooms, formatRoomsBadge, newChatMessages, countUnreadFromOthers, lastUnreadSender, formatChatToast, formatUnreadBadge } from './roomUtils';
+import { ActiveRoomInfo, ChatMessage } from '../types';
 import { buildLetterBag, RUSSIAN_LETTERS } from '../constants/letters';
 
 export function runAllTests(): TestSuiteSummary {
@@ -57,6 +57,9 @@ export function runAllTests(): TestSuiteSummary {
 
   // Test 16: PvP Room Indicators (single-mode button flashing)
   results.push(testRoomIndicators());
+
+  // Test 17: Unread Chat Messages Indicator (PvP button badge)
+  results.push(testUnreadChatIndicator());
 
   const endTime = performance.now();
   const totalDuration = Math.round(endTime - startTime);
@@ -867,6 +870,95 @@ function testRoomIndicators(): TestResult {
     id: 'test-16',
     name: '16. Индикатор PvP-комнат в одиночном режиме (Room Indicators)',
     description: 'Проверка обнаружения новых и заполнившихся комнат (мигание кнопки), фильтра завершённых партий и подписи счётчика.',
+    passed,
+    durationMs: Math.round(performance.now() - start),
+    details
+  };
+}
+
+function msg(sender: string, text: string): ChatMessage {
+  return { sender, text, timestamp: '12:00' };
+}
+
+function testUnreadChatIndicator(): TestResult {
+  const start = performance.now();
+  const details: string[] = [];
+  let passed = true;
+
+  const check = (cond: boolean, okText: string, failText: string) => {
+    if (cond) details.push(okText);
+    else { details.push(failText); passed = false; }
+  };
+
+  const chat = [
+    msg('Система', 'Комната создана. Ожидание соперника...'),
+    msg('Я', 'привет'),
+    msg('Соперник', 'привет!')
+  ];
+
+  // 1. newChatMessages: только «хвост» ленты после уже виденной длины.
+  const fresh = newChatMessages(2, chat);
+  check(
+    fresh.length === 1 && fresh[0].text === 'привет!',
+    '✓ newChatMessages вернул только новые сообщения (1 из 3).',
+    `✗ newChatMessages вернул ${fresh.length} сообщений вместо 1.`
+  );
+
+  // 2. Границы: prevLen = 0 (всё новое) и prevLen > длины (пусто, не падаем).
+  check(
+    newChatMessages(0, chat).length === 3 && newChatMessages(99, chat).length === 0,
+    '✓ Границы ленты обработаны (prevLen=0 и prevLen>len).',
+    '✗ Границы ленты обработаны неверно.'
+  );
+
+  // 3. countUnreadFromOthers: свои и системные не считаются.
+  check(
+    countUnreadFromOthers(chat, 'Я') === 1,
+    '✓ Из своих и системных сообщений непрочитанным считается только чужое (1).',
+    `✗ Неверный подсчёт непрочитанных: ${countUnreadFromOthers(chat, 'Я')} вместо 1.`
+  );
+
+  // 4. Все сообщения — свои → ноль непрочитанных (нет ложного бейджа).
+  check(
+    countUnreadFromOthers([msg('Я', 'a'), msg('Я', 'b')], 'Я') === 0,
+    '✓ Свои сообщения не поднимают счётчик непрочитанных.',
+    '✗ Свои сообщения ошибочно считаются непрочитанными.'
+  );
+
+  // 5. lastUnreadSender: имя автора последнего входящего, но не «Система».
+  check(
+    lastUnreadSender(chat, 'Я') === 'Соперник',
+    '✓ Автор последнего входящего определён верно («Соперник»).',
+    `✗ Автор последнего входящего: ${lastUnreadSender(chat, 'Я')}.`
+  );
+  check(
+    lastUnreadSender([msg('Система', 'партия завершена')], 'Я') === null,
+    '✓ Системное сообщение не считается входящим (автор = null).',
+    '✗ Системное сообщение ошибочно принято за входящее.'
+  );
+
+  // 6. Текст тоста: с именем отправителя и без него.
+  check(
+    formatChatToast('Соперник') === '💬 Новое сообщение от "Соперник"' &&
+    formatChatToast(null).includes('в чате комнаты'),
+    '✓ Тост содержит имя отправителя, а без имени — нейтральный текст.',
+    `✗ Неверный текст тоста: "${formatChatToast('Соперник')}" / "${formatChatToast(null)}".`
+  );
+
+  // 7. Бейдж-счётчик: '3', скрыт при 0, «99+» при переполнении.
+  check(
+    formatUnreadBadge(3) === '3' &&
+    formatUnreadBadge(0) === '' &&
+    formatUnreadBadge(100) === '99+' &&
+    formatUnreadBadge(99) === '99',
+    '✓ Бейдж-счётчик: "3", пустой при 0, "99+" при переполнении.',
+    `✗ Неверный бейдж: "${formatUnreadBadge(3)}" / "${formatUnreadBadge(0)}" / "${formatUnreadBadge(100)}".`
+  );
+
+  return {
+    id: 'test-17',
+    name: '17. Непрочитанные сообщения чата (Unread Chat Indicator)',
+    description: 'Проверка подсчёта новых входящих сообщений, игнора своих и системных, имени отправителя для тоста и бейджа-счётчика «99+».',
     passed,
     durationMs: Math.round(performance.now() - start),
     details

@@ -5,6 +5,23 @@ import { formatHintChatNotice, formatHintBreakdown } from './hintUtils';
 import { diffNewRoomCodes, diffFlashRoomCodes, isSpectatable, hasSpectatableRooms, formatRoomsBadge, newChatMessages, countUnreadFromOthers, lastUnreadSender, formatChatToast, formatUnreadBadge } from './roomUtils';
 import { ActiveRoomInfo, ChatMessage } from '../types';
 import { buildLetterBag, RUSSIAN_LETTERS } from '../constants/letters';
+import {
+  VIRTUAL_ADAPTER_RE,
+  isLikelyPhysicalInterface,
+  isCarrierGradeNatIp,
+  isIpv4,
+  scoreLanCandidate,
+  selectLanIp,
+  pickLanFromList,
+  NetworkInterfaces,
+} from './networkUtils';
+import {
+  parseVersion,
+  compareVersions,
+  isUpdateAvailable,
+  detectInstallMethod,
+  buildUpdateCommand,
+} from './versionUtils';
 
 export function runAllTests(): TestSuiteSummary {
   const startTime = performance.now();
@@ -60,6 +77,9 @@ export function runAllTests(): TestSuiteSummary {
 
   // Test 17: Unread Chat Messages Indicator (PvP button badge)
   results.push(testUnreadChatIndicator());
+
+  // Test 18: Version Comparison & Update Detection
+  results.push(testVersionAndUpdateDetection());
 
   const endTime = performance.now();
   const totalDuration = Math.round(endTime - startTime);
@@ -599,40 +619,118 @@ function testNetworkIpDetection(): TestResult {
   const details: string[] = [];
   let passed = true;
 
-  // Simulate network interface list with virtual adapters (AmneziaVPN, vEthernet, VirtualBox) and active physical LAN (Ethernet with Gateway)
-  const mockInterfaces = [
-    { name: 'AmneziaVPN', ip: '10.8.1.1', mask: '255.255.255.255', isVirtual: true },
-    { name: 'Ethernet 2', ip: '192.168.56.1', mask: '255.255.255.0', isVirtual: true }, // VirtualBox
-    { name: 'vEthernet (Ethernet)', ip: '172.20.240.1', mask: '255.255.240.0', isVirtual: true }, // WSL/Hyper-V
-    { name: 'Ethernet', ip: '192.168.1.177', mask: '255.255.255.0', hasGateway: true, isVirtual: false } // Active Physical Adapter with Gateway 192.168.1.102
-  ];
+  const check = (cond: boolean, okText: string, failText: string) => {
+    if (cond) details.push(okText);
+    else { details.push(failText); passed = false; }
+  };
 
-  // Filtering rule test: Virtual adapter regex
-  const virtualRegex = /amnezia|vethernet|virtual|loopback|vbox|vmware|wsl|docker|vpn|локальной/i;
+  // Фикстура повторяет типичный набор адаптеров разработчика:
+  // VPN/оверлеи + WSL/Hyper-V + VirtualBox-хостонли + активный физический LAN.
+  // IP физической карты намеренно не совпадает с реальным адресом сервера,
+  // чтобы тест не путал «подставленные данные» с боевой конфигурацией.
+  const mockInterfaces: NetworkInterfaces = {
+    'AmneziaVPN': [{ address: '10.8.1.1', family: 'IPv4', internal: false }],
+    'vEthernet (Ethernet)': [{ address: '172.20.240.1', family: 'IPv4', internal: false }], // WSL/Hyper-V
+    'Ethernet 2': [{ address: '192.168.56.1', family: 'IPv4', internal: false }], // VirtualBox host-only
+    'Tailscale': [{ address: '100.73.1.5', family: 'IPv4', internal: false }],
+    'Ethernet': [{ address: '192.168.1.50', family: 'IPv4', internal: false }], // физический LAN
+  };
 
-  const physicalAdapters = mockInterfaces.filter(iface => !virtualRegex.test(iface.name) && !iface.ip.startsWith('192.168.56.'));
+  // 1. Фильтр виртуальных адаптеров (реальный VIRTUAL_ADAPTER_RE сервера).
+  check(
+    VIRTUAL_ADAPTER_RE instanceof RegExp && VIRTUAL_ADAPTER_RE.test('AmneziaVPN'),
+    '✓ Регэксп виртуальных адаптеров активен и отсекает AmneziaVPN.',
+    '✗ Регэксп виртуальных адаптеров не сработал на AmneziaVPN.'
+  );
+  const virtualNames = ['AmneziaVPN', 'vEthernet (Ethernet)', 'Tailscale', 'ZeroTier One', 'VirtualBox Host-Only Network'];
+  check(
+    virtualNames.every(n => !isLikelyPhysicalInterface(n)) &&
+    isLikelyPhysicalInterface('Ethernet') && isLikelyPhysicalInterface('Ethernet 2'),
+    '✓ Виртуальные адаптеры (VPN, WSL, VirtualBox, оверлеи) отсеяны, физические пропущены.',
+    '✗ Фильтр виртуальных адаптеров работает неверно.'
+  );
 
-  if (physicalAdapters.length === 1 && physicalAdapters[0].ip === '192.168.1.177') {
-    details.push(`✓ Фильтр виртуальных адаптеров успешно отклонил AmneziaVPN, vEthernet и VirtualBox.`);
-    details.push(`✓ Выбран правильный физический адаптер "Ethernet" с IP: 192.168.1.177.`);
-  } else {
-    details.push(`✗ Ошибка фильтрации сетевых интерфейсов.`);
-    passed = false;
-  }
+  // 2. CGNAT (RFC 6598, 100.64.0.0/10) — реальная функция isCarrierGradeNatIp.
+  check(
+    isCarrierGradeNatIp('100.64.0.1') && isCarrierGradeNatIp('100.127.255.1') &&
+    !isCarrierGradeNatIp('100.128.0.1') && !isCarrierGradeNatIp('10.0.0.5') && !isCarrierGradeNatIp('192.168.1.50'),
+    '✓ CGNAT-адреса 100.64–127.* распознаны, обычные приватные — нет.',
+    '✗ Неверное распознавание CGNAT-адресов.'
+  );
 
-  // Check IPv4 Format
-  const ipFormatValid = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(physicalAdapters[0]?.ip || '');
-  if (ipFormatValid) {
-    details.push(`✓ Формат найденного IPv4 адреса корректен.`);
-  } else {
-    details.push(`✗ Некорректный формат IPv4.`);
-    passed = false;
-  }
+  // 3. Валидатор IPv4 и балльная оценка пригодности.
+  check(
+    isIpv4('192.168.1.50') && !isIpv4('localhost') && !isIpv4('1.2.3'),
+    '✓ Проверка формата IPv4 корректна.',
+    '✗ Проверка формата IPv4 работает неверно.'
+  );
+  check(
+    scoreLanCandidate('192.168.1.50') === 100 &&
+    scoreLanCandidate('10.0.0.5') === 50 &&
+    scoreLanCandidate('172.31.0.1') === 20 &&
+    scoreLanCandidate('192.168.56.1') === -100,
+    '✓ Балльная оценка LAN-адресов соответствует правилам (192.168 > 10 > 172; VB-подсеть со штрафом).',
+    `✗ Неверная балльная оценка: 192.168=>${scoreLanCandidate('192.168.1.50')}, 10.=>${scoreLanCandidate('10.0.0.5')}, 172.=>${scoreLanCandidate('172.31.0.1')}, vbox=>${scoreLanCandidate('192.168.56.1')}.`
+  );
+
+  // 4. selectLanIp (та же функция, что и в /api/network-ip) выбирает физический LAN.
+  const picked = selectLanIp(mockInterfaces);
+  check(
+    picked !== null && picked.ip === '192.168.1.50' && picked.interface === 'Ethernet',
+    `✓ selectLanIp выбрал физический адаптер "Ethernet" → ${picked ? picked.ip : 'null'}.`,
+    `✗ selectLanIp выбрал неверный адрес: ${picked ? `${picked.interface} → ${picked.ip}` : 'null'}.`
+  );
+
+  // 5. pickLanFromList (аналог `hostname -I`): приоритет 192.168.*, отсечение loopback/CGNAT.
+  check(
+    pickLanFromList(['127.0.0.1', '100.73.1.5', '172.20.0.1', '192.168.1.50']) === '192.168.1.50',
+    '✓ pickLanFromList предпочёл 192.168.*, отбросив loopback и CGNAT.',
+    '✗ pickLanFromList выбрал неверный адрес.'
+  );
+  check(
+    pickLanFromList(['127.0.0.1', '100.73.1.5']) === null,
+    '✓ Если пригодных адресов нет, pickLanFromList возвращает null.',
+    '✗ pickLanFromList вернул непригодный адрес.'
+  );
+
+  // 6. Виртуальный адаптер не должен выигрывать у физического, даже когда
+  //    у виртуального «лучший» диапазон адресов (192.168.* против 10.*).
+  const virtualBetterRange: NetworkInterfaces = {
+    'vEthernet (Ethernet)': [{ address: '192.168.1.10', family: 'IPv4', internal: false }],
+    'Tailscale': [{ address: '100.73.1.5', family: 'IPv4', internal: false }],
+    'Ethernet': [{ address: '10.0.0.5', family: 'IPv4', internal: false }],
+  };
+  const preferPhysical = selectLanIp(virtualBetterRange);
+  check(
+    preferPhysical !== null && preferPhysical.ip === '10.0.0.5' && preferPhysical.interface === 'Ethernet',
+    `✓ Физический адаптер побеждает виртуальный даже с «лучшим» диапазоном (выбран ${preferPhysical ? preferPhysical.ip : 'null'}).`,
+    `✗ Виртуальный адаптер ошибочно выиграл у физического: ${preferPhysical ? `${preferPhysical.interface} → ${preferPhysical.ip}` : 'null'}.`
+  );
+
+  // 7. Запасной проход: физический адрес без бонусного диапазона всё равно
+  //    выбирается, а CGNAT-адрес виртуального адаптера — игнорируется.
+  const fallbackFixture: NetworkInterfaces = {
+    'Tailscale': [{ address: '100.73.1.5', family: 'IPv4', internal: false }],
+    'Ethernet': [{ address: '203.0.113.5', family: 'IPv4', internal: false }], // TEST-NET-3, score 0
+  };
+  const fallbackPick = selectLanIp(fallbackFixture);
+  check(
+    fallbackPick !== null && fallbackPick.ip === '203.0.113.5',
+    `✓ Запасной проход выбрал физический адрес и проигнорировал CGNAT (выбран ${fallbackPick ? fallbackPick.ip : 'null'}).`,
+    `✗ Запасной проход вернул неожиданный результат: ${fallbackPick ? `${fallbackPick.interface} → ${fallbackPick.ip}` : 'null'}.`
+  );
+
+  // 8. Граница: пустая карта интерфейсов → адрес не найден.
+  check(
+    selectLanIp({}) === null,
+    '✓ Пустой список интерфейсов → адрес не найден (null).',
+    '✗ Для пустого списка интерфейсов вернулся адрес.'
+  );
 
   return {
     id: 'test-13',
     name: '13. Сеть: Детекция основного IP и фильтрация VPN/виртуальных карт',
-    description: 'Тестирование алгоритма определения физического IP-адреса и отсечения виртуальных интерфейсов (Amnezia, WSL, VirtualBox).',
+    description: 'Проверка реальных функций определения LAN-IP (networkUtils): фильтр VPN/WSL/VirtualBox, отсечение CGNAT, балльный выбор физического адаптера и приоритет 192.168.*.',
     passed,
     durationMs: Math.round(performance.now() - start),
     details
@@ -879,7 +977,6 @@ function testRoomIndicators(): TestResult {
 function msg(sender: string, text: string): ChatMessage {
   return { sender, text, timestamp: '12:00' };
 }
-
 function testUnreadChatIndicator(): TestResult {
   const start = performance.now();
   const details: string[] = [];
@@ -964,4 +1061,97 @@ function testUnreadChatIndicator(): TestResult {
     details
   };
 }
+function testVersionAndUpdateDetection(): TestResult {
+  const start = performance.now();
+  const details: string[] = [];
+  let passed = true;
+
+  const check = (cond: boolean, okText: string, failText: string) => {
+    if (cond) details.push(okText);
+    else { details.push(failText); passed = false; }
+  };
+
+  // 1. Разбор версии: обычная, с пре-релизом и мусор.
+  check(
+    !!parseVersion('1.2.3') &&
+    parseVersion('1.2.3')!.major === 1 &&
+    parseVersion('1.2.3')!.minor === 2 &&
+    parseVersion('1.2.3')!.patch === 3 &&
+    parseVersion('1.2.3-beta.1')!.prerelease === 'beta.1' &&
+    parseVersion('v1.2.3') === null &&
+    parseVersion('abc') === null &&
+    parseVersion(null) === null,
+    '✓ parseVersion разбирает 1.2.3 / 1.2.3-beta.1 и отвергает мусор.',
+    '✗ parseVersion разобрал версии неверно.'
+  );
+
+  // 2. Сравнение версий, включая пре-релиз (1.0.0 > 1.0.0-beta).
+  check(
+    compareVersions('1.0.0', '1.0.0') === 0 &&
+    compareVersions('1.0.1', '1.0.0') > 0 &&
+    compareVersions('0.9.9', '1.0.0') < 0 &&
+    compareVersions('2.0.0', '1.9.9') > 0 &&
+    compareVersions('1.0.0', '1.0.0-beta') > 0,
+    '✓ compareVersions корректно упорядочивает версии (включая пре-релизы).',
+    '✗ compareVersions дал неверный порядок версий.'
+  );
+
+  // 3. Релизная версия: сервер новее → обновление есть; равно → нет.
+  check(
+    isUpdateAvailable({ clientVersion: '1.0.0', clientBuildTime: '2026-01-01T00:00:00.000Z', serverVersion: '1.1.0', serverBuildTime: null }) === true &&
+    isUpdateAvailable({ clientVersion: '1.1.0', clientBuildTime: null, serverVersion: '1.1.0', serverBuildTime: null }) === false &&
+    isUpdateAvailable({ clientVersion: '2.0.0', clientBuildTime: null, serverVersion: '1.9.0', serverBuildTime: null }) === false,
+    '✓ isUpdateAvailable срабатывает только когда сервер новее клиента.',
+    '✗ isUpdateAvailable неверно определил обновление по версии.'
+  );
+
+  // 4. Равные номера, но разное время сборки → хотфикс, обновление нужно.
+  check(
+    isUpdateAvailable({ clientVersion: '1.0.0', clientBuildTime: '2026-01-01T00:00:00.000Z', serverVersion: '1.0.0', serverBuildTime: '2026-02-01T00:00:00.000Z' }) === true &&
+    isUpdateAvailable({ clientVersion: '1.0.0', clientBuildTime: '2026-01-01T00:00:00.000Z', serverVersion: '1.0.0', serverBuildTime: '2026-01-01T00:00:00.000Z' }) === false,
+    '✓ При равных версиях обновление определяется по времени сборки (хотфикс).',
+    '✗ Хотфикс по времени сборки определён неверно.'
+  );
+
+  // 5. Безопасность: сервер недоступен → не паникуем, баннер не показываем.
+  check(
+    isUpdateAvailable({ clientVersion: '1.0.0', clientBuildTime: null, serverVersion: null, serverBuildTime: null }) === false &&
+    isUpdateAvailable({ clientVersion: 'unknown', clientBuildTime: null, serverVersion: '1.0.0', serverBuildTime: null }) === false,
+    '✓ Без версии сервера/клиента обновление не предлагается (тихий фолбэк).',
+    '✗ При отсутствии данных о версии показал ложное обновление.'
+  );
+
+  // 6. Определение способа установки по признакам окружения.
+  check(
+    detectInstallMethod({ hasGit: true, isPm2Runtime: true, hasPm2Config: true, isDocker: false }) === 'git-pm2' &&
+    detectInstallMethod({ hasGit: true, isPm2Runtime: false, hasPm2Config: false, isDocker: false }) === 'git' &&
+    detectInstallMethod({ hasGit: false, isPm2Runtime: true, hasPm2Config: false, isDocker: false }) === 'pm2' &&
+    detectInstallMethod({ hasGit: false, isPm2Runtime: false, hasPm2Config: false, isDocker: false }) === 'standalone' &&
+    detectInstallMethod({ hasGit: true, isPm2Runtime: true, hasPm2Config: true, isDocker: true }) === 'docker',
+    '✓ detectInstallMethod: docker > git+pm2 > git > pm2 > standalone.',
+    '✗ detectInstallMethod вернул неверный способ установки.'
+  );
+
+  // 7. Команда обновления под каждый способ установки.
+  const cmdGitPm2 = buildUpdateCommand('git-pm2', { projectDir: '/opt/scrabble', branch: 'main' });
+  const cmdStandalone = buildUpdateCommand('standalone', { projectDir: '/opt/scrabble' });
+  const cmdDocker = buildUpdateCommand('docker', { projectDir: '/opt/scrabble' });
+  check(
+    cmdGitPm2.includes('git pull origin main') && cmdGitPm2.includes('npm run build') && cmdGitPm2.includes('pm2 restart scrabble') &&
+    cmdStandalone.includes('git pull') === false && cmdStandalone.includes('npm start') &&
+    cmdDocker.includes('docker compose'),
+    '✓ buildUpdateCommand собирает команду под git+pm2, standalone и docker.',
+    `✗ Неверные команды обновления: "${cmdGitPm2}" / "${cmdStandalone}" / "${cmdDocker}".`
+  );
+
+  return {
+    id: 'test-18',
+    name: '18. Версия и проверка обновлений (Version & Update Detection)',
+    description: 'Проверка сравнения версий, детекта обновления по номеру/времени сборки, определения способа установки (git+pm2/docker/…) и сборки команды обновления.',
+    passed,
+    durationMs: Math.round(performance.now() - start),
+    details
+  };
+}
+
 

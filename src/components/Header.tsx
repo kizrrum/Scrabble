@@ -14,6 +14,7 @@ interface HeaderProps {
   onOpenTests: () => void;
   onOpenDictionary: () => void;
   onOpenRules: () => void;
+  onOpenAbout: () => void;
   onNewGame: () => void;
 }
 
@@ -28,6 +29,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenTests,
   onOpenDictionary,
   onOpenRules,
+  onOpenAbout,
   onNewGame,
 }) => {
   // Пульсация — только как сигнал «есть что-то новое»: новая комната
@@ -138,6 +140,15 @@ export const Header: React.FC<HeaderProps> = ({
           >
             <HelpCircle className="w-4 h-4 text-emerald-300" />
             <span className="hidden lg:inline">Правила</span>
+          </button>
+
+          <button
+            onClick={onOpenAbout}
+            className="flex items-center px-2 lg:px-2.5 py-1.5 rounded-lg bg-emerald-900/70 hover:bg-emerald-800/80 text-emerald-200 text-sm font-bold border border-emerald-700/50 transition-all"
+            title="О программе: автор, лицензия, версия"
+            aria-label="О программе: автор, лицензия, версия"
+          >
+            ©
           </button>
 
           <button

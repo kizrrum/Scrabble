@@ -6,23 +6,17 @@ import fs from 'fs';
 import { execSync } from 'child_process';
 import { Server, Socket } from 'socket.io';
 import { formatHintChatNotice, formatHintBreakdown } from './src/utils/hintUtils';
-
-const VIRTUAL_ADAPTER_RE = /amnezia|vethernet|virtual|loopback|vbox|vmware|wsl|docker|vpn|tailscale|zerotier|локальной/i;
-
-function isLikelyPhysicalInterface(name: string): boolean {
-  return !VIRTUAL_ADAPTER_RE.test(name);
-}
-
-// CGNAT addresses (RFC 6598, 100.64.0.0/10) are handed out by Tailscale,
-// ZeroTier and carrier-grade NAT. They are reachable only inside the private
-// overlay and MUST never be advertised as a public game-server address.
-function isCarrierGradeNatIp(ip: string): boolean {
-  const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (!m) return false;
-  const a = parseInt(m[1], 10);
-  const b = parseInt(m[2], 10);
-  return a === 100 && b >= 64 && b <= 127;
-}
+import {
+  isLikelyPhysicalInterface,
+  isCarrierGradeNatIp,
+  selectLanIp,
+  pickLanFromList,
+} from './src/utils/networkUtils';
+import {
+  detectInstallMethod,
+  buildUpdateCommand,
+  type InstallMethod,
+} from './src/utils/versionUtils';
 
 interface TileData {
   id: string;
@@ -239,6 +233,96 @@ function readHistory(limit: number): Array<{ timestamp: string; mode: string; my
   }
 }
 
+interface VersionContext {
+  name: string;
+  version: string;
+  installMethod: InstallMethod;
+  updateCommand: string;
+  projectDir: string;
+  repoUrl: string;
+  commit: string | null;
+  branch: string | null;
+}
+
+const REPO_URL = 'https://github.com/kizrrum/Scrabble';
+
+/** Читает name/version из package.json в каталоге запуска. */
+function readPackageInfo(): { name: string; version: string } {
+  try {
+    const raw = fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8');
+    const pkg = JSON.parse(raw);
+    return {
+      name: typeof pkg.name === 'string' ? pkg.name : 'erudit',
+      version: typeof pkg.version === 'string' ? pkg.version : '0.0.0',
+    };
+  } catch {
+    return { name: 'erudit', version: '0.0.0' };
+  }
+}
+
+/** Время сборки развёрнутого клиента из dist/build-info.json (фолбэк — mtime). */
+function distBuildTime(): string | null {
+  const distDir = path.join(process.cwd(), 'dist');
+  try {
+    const info = JSON.parse(fs.readFileSync(path.join(distDir, 'build-info.json'), 'utf8'));
+    if (info && typeof info.buildTime === 'string') return info.buildTime;
+  } catch {
+    // build-info.json может отсутствовать (старая сборка) — используем mtime.
+  }
+  try {
+    return fs.statSync(path.join(distDir, 'index.html')).mtime.toISOString();
+  } catch {
+    return null;
+  }
+}
+
+/** Тихо (без ошибок в логах) считывает git-состояние рабочей копии. */
+function readGitInfo(): { hasGit: boolean; commit: string | null; branch: string | null } {
+  const hasGit = fs.existsSync(path.join(process.cwd(), '.git'));
+  if (!hasGit) return { hasGit: false, commit: null, branch: null };
+  const run = (cmd: string): string | null => {
+    try {
+      return execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }).trim() || null;
+    } catch {
+      return null;
+    }
+  };
+  return { hasGit: true, commit: run('git rev-parse --short HEAD'), branch: run('git rev-parse --abbrev-ref HEAD') };
+}
+
+/**
+ * Разово определяет версию и способ установки этой инсталляции.
+ * Вызывается один раз при старте, чтобы не дёргать git на каждый запрос.
+ */
+function detectVersionContext(): VersionContext {
+  const pkg = readPackageInfo();
+  const git = readGitInfo();
+  const isPm2Runtime = Boolean(process.env.pm_id || process.env.PM2_HOME);
+  const hasPm2Config = fs.existsSync(path.join(process.cwd(), 'ecosystem.config.cjs'));
+  const isDocker = fs.existsSync('/.dockerenv') || process.env.container === 'docker';
+
+  const installMethod = detectInstallMethod({
+    hasGit: git.hasGit,
+    isPm2Runtime,
+    hasPm2Config,
+    isDocker,
+  });
+
+  return {
+    name: pkg.name,
+    version: pkg.version,
+    installMethod,
+    updateCommand: buildUpdateCommand(installMethod, {
+      projectDir: process.cwd(),
+      branch: git.branch || undefined,
+    }),
+    projectDir: process.cwd(),
+    repoUrl: REPO_URL,
+    commit: git.commit,
+    branch: git.branch,
+  };
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
@@ -247,6 +331,12 @@ async function startServer() {
   });
 
   const PORT = Number(process.env.PORT) || 3002;
+
+  // Версия и способ установки определяются один раз при старте — /api/version
+  // отдаёт их мгновенно, а клиент сравнивает со своей версией сборки.
+  // Время сборки dist читаем на каждый запрос: если сервер собран заново без
+  // перезапуска (раздаёт свежий бандл), клиенты увидят это сразу.
+  const versionContext = detectVersionContext();
 
   app.use(express.json());
 
@@ -295,7 +385,23 @@ async function startServer() {
   }
 
   app.get('/api/health', (req, res) => {
-    res.json({ status: 'ok', activeRooms: rooms.size });
+    res.json({ status: 'ok', activeRooms: rooms.size, version: versionContext.version });
+  });
+
+  // Сведения о версии/сборке/способе установки. Используется «О программе» и
+  // проверкой обновлений: клиент сравнивает свою версию сборки с этой.
+  app.get('/api/version', (req, res) => {
+    res.json({
+      name: versionContext.name,
+      version: versionContext.version,
+      serverBuildTime: distBuildTime(),
+      installMethod: versionContext.installMethod,
+      updateCommand: versionContext.updateCommand,
+      projectDir: versionContext.projectDir,
+      repoUrl: versionContext.repoUrl,
+      commit: versionContext.commit,
+      branch: versionContext.branch,
+    });
   });
 
   app.get('/api/rooms', (req, res) => {
@@ -367,56 +473,16 @@ async function startServer() {
 
       try {
         const hostOut = execSync('hostname -I 2>/dev/null', { encoding: 'utf8', timeout: 2000 }).trim();
-        const ips = hostOut.split(/\s+/).filter(ip => /^\d+\.\d+\.\d+\.\d+$/.test(ip) && !ip.startsWith('127.') && !isCarrierGradeNatIp(ip));
-        const pref192 = ips.find(ip => ip.startsWith('192.168.'));
-        if (pref192) return res.json({ ip: pref192, port: PORT, source: 'hostname_i' });
-        if (ips[0]) return res.json({ ip: ips[0], port: PORT, source: 'hostname_i' });
+        const picked = pickLanFromList(hostOut.split(/\s+/));
+        if (picked) return res.json({ ip: picked, port: PORT, source: 'hostname_i' });
       } catch (e) {}
     }
 
-    // 2. Fallback filtering: skip virtual adapters and rank physical networks
-    const candidates: { ip: string; name: string; score: number }[] = [];
-
-    for (const name of Object.keys(interfaces)) {
-      if (VIRTUAL_ADAPTER_RE.test(name)) {
-        continue;
-      }
-
-      for (const iface of interfaces[name] || []) {
-        if (iface.family === 'IPv4' && !iface.internal) {
-          const ip = iface.address;
-          if (isCarrierGradeNatIp(ip)) continue;
-          let score = 0;
-
-          if (ip.startsWith('192.168.')) {
-            score += 100;
-          } else if (ip.startsWith('10.')) {
-            score += 50;
-          } else if (ip.startsWith('172.')) {
-            score += 20;
-          }
-
-          if (ip.startsWith('192.168.56.') || ip.startsWith('172.20.') || ip.startsWith('172.27.')) {
-            score -= 200;
-          }
-
-          candidates.push({ ip, name, score });
-        }
-      }
-    }
-
-    candidates.sort((a, b) => b.score - a.score);
-    if (candidates.length > 0 && candidates[0].score > 0) {
-      return res.json({ ip: candidates[0].ip, port: PORT, interface: candidates[0].name });
-    }
-
-    // Fallback if no specific adapter matched
-    for (const name of Object.keys(interfaces)) {
-      for (const iface of interfaces[name] || []) {
-        if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('127.') && !isCarrierGradeNatIp(iface.address)) {
-          return res.json({ ip: iface.address, port: PORT, interface: name });
-        }
-      }
+    // 2. Fallback filtering: skip virtual adapters and rank physical networks.
+    //    selectLanIp уже включает запасной проход по всем адаптерам.
+    const picked = selectLanIp(interfaces);
+    if (picked) {
+      return res.json({ ip: picked.ip, port: PORT, interface: picked.interface });
     }
 
     res.json({ ip: 'localhost', port: PORT });

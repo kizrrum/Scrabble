@@ -8,6 +8,8 @@ import { Rack } from './components/Rack';
 import { TestRunnerModal } from './components/TestRunnerModal';
 import { DictionaryModal } from './components/DictionaryModal';
 import { RulesModal } from './components/RulesModal';
+import { AboutModal } from './components/AboutModal';
+import { UpdateBanner } from './components/UpdateBanner';
 import { PvPModal } from './components/PvPModal';
 import { StatsModal } from './components/StatsModal';
 import { Toast, ToastMessage } from './components/Toast';
@@ -35,8 +37,13 @@ import { buildLetterBag } from './constants/letters';
 import { defaultDictionary } from './dictionary/gaddag';
 import { formatHintBreakdown } from './utils/hintUtils';
 import { diffFlashRoomCodes, newChatMessages, countUnreadFromOthers, lastUnreadSender, formatChatToast } from './utils/roomUtils';
+import { isUpdateAvailable, type ServerVersionInfo } from './utils/versionUtils';
 
 const SAVE_KEY = 'erudit_saved_game_v1';
+
+// Версия и время сборки этого бандла — подставляются Vite (см. vite.config.ts).
+const CLIENT_VERSION = __APP_VERSION__;
+const CLIENT_BUILD_TIME = __APP_BUILD_TIME__;
 
 function buildInitialSinglePlayerState() {
   const newBag = buildLetterBag();
@@ -162,6 +169,12 @@ export default function App() {
   const [isTestsOpen, setIsTestsOpen] = useState<boolean>(false);
   const [isDictOpen, setIsDictOpen] = useState<boolean>(false);
   const [isRulesOpen, setIsRulesOpen] = useState<boolean>(false);
+  const [isAboutOpen, setIsAboutOpen] = useState<boolean>(false);
+
+  // Проверка обновлений: сервер отдаёт свою версию/сборку (/api/version).
+  // Если сервер новее открытой страницы — предлагаем обновиться.
+  const [serverInfo, setServerInfo] = useState<ServerVersionInfo | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState<string | null>(null);
 
   // Toasts
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -241,6 +254,12 @@ export default function App() {
         } else {
           setWinnerMessage(`Ничья! (Конец партии) ${scoreDetail}`);
         }
+      } else {
+        // Комната активна → партия идёт. Сбрасываем возможное «залипание»
+        // gameOver от завершённой одиночной партии, иначе Board/Rack
+        // остаются disabled и сделать ход невозможно.
+        setGameOver(false);
+        setWinnerMessage('');
       }
     });
 
@@ -309,6 +328,11 @@ export default function App() {
         if (response.success && response.roomState) {
           setMode('pvp');
           setPvpState(response.roomState);
+          // Вход в PvP: сбрасываем gameOver, оставшийся от одиночной партии,
+          // иначе поле и рука останутся заблокированными. Ниже, если комната
+          // уже завершена, флаг выставится заново по статусу сервера.
+          setGameOver(false);
+          setWinnerMessage('');
           setBoard(response.roomState.board);
           setHumanRack(response.roomState.myRack);
           if (response.roomState.myRole === 'p1') {
@@ -394,6 +418,49 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
+
+  // Проверка версии сервера. Опрашиваем при показе вкладки (и раз в минуту,
+  // пока она открыта): если сервер обновили, клиент предложит перезагрузиться,
+  // не требуя, чтобы игрок сам догадался нажать F5.
+  useEffect(() => {
+    const pullVersion = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      fetch('/api/version')
+        .then(res => (res.ok ? res.json() : null))
+        .then((data: ServerVersionInfo | null) => {
+          if (data && typeof data.version === 'string') setServerInfo(data);
+        })
+        .catch(() => {});
+    };
+
+    pullVersion();
+    const interval = setInterval(pullVersion, 60000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') pullVersion();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
+  // Подпись текущей серверной сборки. Позволяет «запомнить» отклонённый баннер:
+  // он не всплывёт снова, пока не появится следующая новая версия.
+  const updateSignature = serverInfo ? `${serverInfo.version}|${serverInfo.serverBuildTime ?? ''}` : '';
+  const updateAvailable = isUpdateAvailable({
+    clientVersion: CLIENT_VERSION,
+    clientBuildTime: CLIENT_BUILD_TIME,
+    serverVersion: serverInfo?.version ?? null,
+    serverBuildTime: serverInfo?.serverBuildTime ?? null,
+  });
+  const showUpdateBanner = updateAvailable && updateSignature !== updateDismissed;
+
+  const reloadPage = () => {
+    window.location.reload();
+  };
 
   // Открытие списка PvP снимает мигание (игрок увидел комнаты).
   useEffect(() => {
@@ -663,6 +730,8 @@ export default function App() {
       if (res.success) {
         setMode('pvp');
         setPvpState(res.roomState);
+        setGameOver(false);
+        setWinnerMessage('');
         localStorage.setItem('erudit_pvp_room_code', res.code);
         localStorage.setItem('erudit_pvp_role', 'p1');
         if (res.token) localStorage.setItem(`erudit_pvp_token_${res.code}`, res.token);
@@ -683,6 +752,8 @@ export default function App() {
       if (res.success) {
         setMode('pvp');
         setPvpState(res.roomState);
+        setGameOver(false);
+        setWinnerMessage('');
         localStorage.setItem('erudit_pvp_room_code', res.code);
         localStorage.setItem('erudit_pvp_role', res.role || 'p2');
         if (res.token) localStorage.setItem(`erudit_pvp_token_${res.code}`, res.token);
@@ -702,6 +773,8 @@ export default function App() {
       if (res.success && res.roomState) {
         setMode('pvp');
         setPvpState(res.roomState);
+        setGameOver(false);
+        setWinnerMessage('');
         setBoard(res.roomState.board);
         setHumanRack([]);
         setHumanScore(res.roomState.p1?.score || 0);
@@ -1027,6 +1100,9 @@ export default function App() {
   };
 
   const isMyTurn = mode === 'single' ? currentPlayer === 'human' : pvpState?.turn === pvpState?.myRole;
+  // «Игра окончена» в контексте текущей сцены: в сингле — свой флаг, в PvP —
+  // только статус комнаты от сервера. Исключает протечку gameOver из сингла в PvP.
+  const sceneGameOver = mode === 'single' ? gameOver : pvpState?.status === 'finished';
 
   return (
     <div className="h-dvh overflow-y-auto bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-emerald-900 via-emerald-950 to-slate-950 text-emerald-50 flex flex-col font-sans select-none pb-[max(env(safe-area-inset-bottom),0.5rem)] lg:h-auto lg:min-h-screen lg:overflow-visible lg:pb-10">
@@ -1042,6 +1118,7 @@ export default function App() {
         onOpenTests={() => setIsTestsOpen(true)}
         onOpenDictionary={() => setIsDictOpen(true)}
         onOpenRules={() => setIsRulesOpen(true)}
+        onOpenAbout={() => setIsAboutOpen(true)}
         onNewGame={startNewGame}
       />
 
@@ -1056,7 +1133,7 @@ export default function App() {
             hintCells={hintCells}
             onCellClick={handleCellClick}
             onCellDrop={handleCellDrop}
-            disabled={!isMyTurn || gameOver}
+            disabled={!isMyTurn || sceneGameOver}
           />
         </div>
 
@@ -1068,7 +1145,7 @@ export default function App() {
             aiScore={aiScore}
             currentPlayer={currentPlayer}
             bagCount={mode === 'pvp' ? (pvpState?.bagCount || 0) : bag.length}
-            gameOver={gameOver}
+            gameOver={sceneGameOver}
             winnerMessage={winnerMessage}
             mode={mode}
             p1Name={pvpState?.p1?.name}
@@ -1093,11 +1170,21 @@ export default function App() {
             onExchangeTiles={handleExchangeTiles}
             onPassTurn={handlePassTurn}
             onGetHint={handleGetHint}
-            disabled={!isMyTurn || gameOver}
+            disabled={!isMyTurn || sceneGameOver}
           />
           </div>
         </div>
       </main>
+
+      {/* Обновление сборки на сервере: предлагаем перезагрузить страницу. */}
+      <UpdateBanner
+        isOpen={showUpdateBanner}
+        clientVersion={CLIENT_VERSION}
+        serverInfo={serverInfo}
+        onReload={reloadPage}
+        onOpenAbout={() => setIsAboutOpen(true)}
+        onDismiss={() => setUpdateDismissed(updateSignature)}
+      />
 
       {/* Modals & Dialogs */}
       <PvPModal
@@ -1139,6 +1226,16 @@ export default function App() {
       <RulesModal
         isOpen={isRulesOpen}
         onClose={() => setIsRulesOpen(false)}
+      />
+
+      <AboutModal
+        isOpen={isAboutOpen}
+        onClose={() => setIsAboutOpen(false)}
+        serverInfo={serverInfo}
+        clientVersion={CLIENT_VERSION}
+        clientBuildTime={CLIENT_BUILD_TIME}
+        updateAvailable={updateAvailable}
+        onReload={reloadPage}
       />
 
       {/* Toast Notifications */}

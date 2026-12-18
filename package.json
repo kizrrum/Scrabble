@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "description": "Эрудит (русский Scrabble) — одиночная игра против ИИ и онлайн PvP по локальной сети",
+  "author": "kizrrum",
   "license": "GPL-3.0",
   "type": "module",
   "engines": {
@@ -14,7 +15,10 @@
     "start": "node dist/server.cjs",
     "serve": "npm run build && npm start",
     "clean": "node -e \"const fs=require('fs');for(const p of ['dist','server.cjs','server.cjs.map'])fs.rmSync(p,{recursive:true,force:true})\"",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "release": "npm version patch -m \"release: v%s\" && git push --follow-tags",
+    "release:minor": "npm version minor -m \"release: v%s\" && git push --follow-tags",
+    "release:major": "npm version major -m \"release: v%s\" && git push --follow-tags"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.14",

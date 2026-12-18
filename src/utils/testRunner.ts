@@ -2,6 +2,8 @@ import { TestResult, TestSuiteSummary, PlacedTile, Tile, BoardCell } from '../ty
 import { defaultDictionary } from '../dictionary/gaddag';
 import { createEmptyBoard, validateMove, findBestMoveForAI, computeFinalScores, determineGameEnd, sumRackPoints } from './gameLogic';
 import { formatHintChatNotice, formatHintBreakdown } from './hintUtils';
+import { diffNewRoomCodes, diffFlashRoomCodes, isSpectatable, hasSpectatableRooms, formatRoomsBadge } from './roomUtils';
+import { ActiveRoomInfo } from '../types';
 import { buildLetterBag, RUSSIAN_LETTERS } from '../constants/letters';
 
 export function runAllTests(): TestSuiteSummary {
@@ -52,6 +54,9 @@ export function runAllTests(): TestSuiteSummary {
 
   // Test 15: Hint Usage Recording
   results.push(testHintRecording());
+
+  // Test 16: PvP Room Indicators (single-mode button flashing)
+  results.push(testRoomIndicators());
 
   const endTime = performance.now();
   const totalDuration = Math.round(endTime - startTime);
@@ -756,6 +761,112 @@ function testHintRecording(): TestResult {
     id: 'test-15',
     name: '15. Фиксация использования подсказки (Hint Recording)',
     description: 'Проверка форматирования системного сообщения о подсказке и записи в историю ходов (с найденным словом и без него).',
+    passed,
+    durationMs: Math.round(performance.now() - start),
+    details
+  };
+}
+
+function makeRoom(code: string, status: ActiveRoomInfo['status'], spectatable?: boolean): ActiveRoomInfo {
+  return {
+    code,
+    p1Name: 'Игрок 1',
+    p2Name: status === 'waiting' ? 'Ожидание...' : 'Игрок 2',
+    p1Score: 0,
+    p2Score: 0,
+    status,
+    created: Date.now(),
+    turn: 'p1',
+    p1Connected: true,
+    p2Connected: status !== 'waiting',
+    spectatable
+  };
+}
+
+function testRoomIndicators(): TestResult {
+  const start = performance.now();
+  const details: string[] = [];
+  let passed = true;
+
+  const check = (cond: boolean, okText: string, failText: string) => {
+    if (cond) details.push(okText);
+    else { details.push(failText); passed = false; }
+  };
+
+  // 1. Новая комната в списке — должна «мигнуть».
+  const prevEmpty: ActiveRoomInfo[] = [];
+  const withOne = [makeRoom('ABC123', 'waiting')];
+  check(
+    diffFlashRoomCodes(prevEmpty, withOne).length === 1,
+    '✓ Появление новой комнаты распознано (кнопка замигает).',
+    '✗ Появление новой комнаты не распознано.'
+  );
+
+  // 2. Комната стала полной (waiting -> active) — тоже повод мигнуть.
+  const roomActive = [makeRoom('ABC123', 'active')];
+  check(
+    diffFlashRoomCodes(withOne, roomActive).length === 1,
+    '✓ Переход «ожидание → игра» распознан (комната стала полной).',
+    '✗ Переход «ожидание → игра» не распознан.'
+  );
+
+  // 3. Ничего не изменилось — не мигаем.
+  check(
+    diffFlashRoomCodes(roomActive, roomActive).length === 0,
+    '✓ Без изменений список не мигает (нет ложных срабатываний).',
+    '✗ Список мигает без изменений.'
+  );
+
+  // 4. diffNewRoomCodes: только реально новые коды, исчезнувшие не считаются.
+  const two = [makeRoom('ABC123', 'active'), makeRoom('XYZ789', 'waiting')];
+  const newCodes = diffNewRoomCodes(withOne, two);
+  check(
+    newCodes.length === 1 && newCodes[0] === 'XYZ789',
+    `✓ Новый код определён верно: ${JSON.stringify(newCodes)}`,
+    `✗ Неверное определение новых кодов: ${JSON.stringify(newCodes)}`
+  );
+
+  // 5. Пустой первый снапшот (страница только открылась) не должен шуметь
+  //    при наличии уже существующих комнат — их видно, но мигать не на что.
+  check(
+    diffNewRoomCodes(withOne, withOne).length === 0,
+    '✓ Уже известные комнаты повторно новыми не считаются.',
+    '✗ Известные комнаты ошибочно считаются новыми.'
+  );
+
+  // 6. isSpectatable: завершённую партию смотреть нельзя, активную — можно.
+  check(
+    isSpectatable(makeRoom('ABC123', 'active')) === true &&
+    isSpectatable(makeRoom('ABC123', 'waiting')) === true,
+    '✓ Незавершённые комнаты доступны для просмотра.',
+    '✗ Незавершённые комнаты ошибочно скрыты от просмотра.'
+  );
+  check(
+    isSpectatable(makeRoom('ABC123', 'finished', false)) === false,
+    '✓ Завершённая партия не предлагается для просмотра.',
+    '✗ Завершённая партия предлагается для просмотра.'
+  );
+
+  // 7. hasSpectatableRooms: пустой список — смотреть нечего.
+  check(
+    hasSpectatableRooms([]) === false && hasSpectatableRooms(withOne) === true,
+    '✓ Наличие доступных комнат определяется верно.',
+    '✗ Неверное определение доступных комнат.'
+  );
+
+  // 8. Бейдж-счётчик.
+  check(
+    formatRoomsBadge(0) === 'PvP Онлайн' &&
+    formatRoomsBadge(2) === 'PvP · 2' &&
+    formatRoomsBadge(0.5) === 'PvP Онлайн',
+    '✓ Подпись кнопки: «PvP Онлайн» без комнат и «PvP · 2» при двух комнатах.',
+    `✗ Неверная подпись: "${formatRoomsBadge(0)}" / "${formatRoomsBadge(2)}"`
+  );
+
+  return {
+    id: 'test-16',
+    name: '16. Индикатор PvP-комнат в одиночном режиме (Room Indicators)',
+    description: 'Проверка обнаружения новых и заполнившихся комнат (мигание кнопки), фильтра завершённых партий и подписи счётчика.',
     passed,
     durationMs: Math.round(performance.now() - start),
     details

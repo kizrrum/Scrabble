@@ -250,12 +250,24 @@ async function startServer() {
 
   app.use(express.json());
 
-  app.get('/api/health', (req, res) => {
-    res.json({ status: 'ok', activeRooms: rooms.size });
-  });
+  // Единый источник данных о комнатах: используется и REST-роутом, и
+  // push-каналом socket.io, чтобы список комнат в одиночном режиме обновлялся
+  // мгновенно, а не только по опросу.
+  function listRooms() {
+    const list: Array<{
+      code: string;
+      p1Name: string;
+      p2Name: string;
+      p1Score: number;
+      p2Score: number;
+      status: 'waiting' | 'active' | 'finished';
+      created: number;
+      turn: 'p1' | 'p2';
+      p1Connected: boolean;
+      p2Connected: boolean;
+      spectatable: boolean;
+    }> = [];
 
-  app.get('/api/rooms', (req, res) => {
-    const list = [];
     for (const [code, room] of rooms.entries()) {
       list.push({
         code: room.code,
@@ -265,10 +277,29 @@ async function startServer() {
         p2Score: room.p2?.score || 0,
         status: room.status,
         created: room.created,
-        turn: room.turn
+        turn: room.turn,
+        p1Connected: room.p1?.connected ?? false,
+        p2Connected: room.p2?.connected ?? false,
+        // Смотреть можно любую незавершённую партию, где есть хотя бы один живой игрок.
+        spectatable: room.status !== 'finished' && (room.p1?.connected === true || room.p2?.connected === true)
       });
     }
-    res.json({ rooms: list });
+
+    return list;
+  }
+
+  // Рассылаем список активных комнат всем подключённым клиентам (в том числе
+  // тем, кто сейчас играет в одиночном режиме — у них мигает кнопка PvP).
+  function broadcastRoomsList() {
+    io.emit('rooms_update', listRooms());
+  }
+
+  app.get('/api/health', (req, res) => {
+    res.json({ status: 'ok', activeRooms: rooms.size });
+  });
+
+  app.get('/api/rooms', (req, res) => {
+    res.json({ rooms: listRooms() });
   });
 
   app.get('/api/network-ip', (req, res) => {
@@ -483,6 +514,8 @@ async function startServer() {
       currentRoomCode = code;
       currentPlayerRole = 'p1';
 
+      broadcastRoomsList(); // новая комната — мигаем у всех, включая одиночный режим
+
       if (typeof callback === 'function') {
         callback({
           success: true,
@@ -604,6 +637,7 @@ async function startServer() {
           });
         }
         broadcastRoomState(room);
+        broadcastRoomsList(); // соперник подключился — комната стала полной
         return;
       }
 
@@ -880,6 +914,7 @@ async function startServer() {
             });
 
             broadcastRoomState(room);
+            broadcastRoomsList(); // игрок отключился — обновляем флаги connected
 
             // Auto-cleanup: if the player does not reconnect in time, delete the room.
             const role = currentPlayerRole;
@@ -891,6 +926,7 @@ async function startServer() {
                 const p = role === 'p1' ? stillRoom.p1 : stillRoom.p2;
                 if (p && !p.connected) {
                   rooms.delete(room.code);
+                  broadcastRoomsList(); // комната удалена — список меняется
                 }
               }
             }, RECONNECT_TIMEOUT_MS);
@@ -958,6 +994,7 @@ async function startServer() {
     });
 
     broadcastRoomState(room);
+    broadcastRoomsList(); // партия завершена — статус комнаты сменился на finished
   }
 
   // Serve the app. Production is the default (so `node dist/server.cjs` works

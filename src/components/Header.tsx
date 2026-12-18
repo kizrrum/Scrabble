@@ -1,10 +1,13 @@
 import React from 'react';
 import { Play, HelpCircle, BookOpen, FlaskConical, RotateCcw, Users, BarChart3 } from 'lucide-react';
 import { GameMode } from '../types';
+import { formatRoomsBadge } from '../utils/roomUtils';
 
 interface HeaderProps {
   mode: GameMode;
   pvpCode?: string;
+  activeRoomsCount?: number;
+  hasNewRoom?: boolean;
   onOpenPvPModal: () => void;
   onOpenStats: () => void;
   onOpenTests: () => void;
@@ -16,6 +19,8 @@ interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({
   mode,
   pvpCode,
+  activeRoomsCount = 0,
+  hasNewRoom = false,
   onOpenPvPModal,
   onOpenStats,
   onOpenTests,
@@ -23,6 +28,12 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenRules,
   onNewGame,
 }) => {
+  // Мигаем, когда появилась новая/полная комната (в любом режиме), либо когда
+  // мы уже в PvP-комнате.
+  const shouldFlash = hasNewRoom || mode === 'pvp';
+  const pvpButtonLabel = mode === 'pvp'
+    ? `PvP (${pvpCode || 'Комната'})`
+    : formatRoomsBadge(activeRoomsCount);
   return (
     <header className="bg-emerald-950/90 text-emerald-100 border-b border-emerald-800/80 shadow-lg px-3 sm:px-4 py-2 lg:py-3 sticky top-0 z-30 backdrop-blur-md">
       <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
@@ -61,15 +72,28 @@ export const Header: React.FC<HeaderProps> = ({
 
           <button
             onClick={onOpenPvPModal}
-            className={`flex items-center gap-1.5 px-2.5 lg:px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow border transition-all active:scale-95 ${
-              mode === 'pvp'
+            className={`relative flex items-center gap-1.5 px-2.5 lg:px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow border transition-all active:scale-95 ${
+              shouldFlash
                 ? 'bg-amber-600 text-white border-amber-400 animate-pulse'
                 : 'bg-emerald-900/80 hover:bg-emerald-800 text-emerald-100 border-emerald-700/60'
-            }`}
-            title="Сетевой PvP режим"
+            } ${hasNewRoom && mode === 'single' ? 'ring-2 ring-amber-400 ring-offset-1 ring-offset-emerald-950' : ''}`}
+            title={
+              mode === 'pvp'
+                ? 'Сетевой PvP режим'
+                : activeRoomsCount > 0
+                ? `Активных PvP-комнат: ${activeRoomsCount}. Нажмите, чтобы посмотреть или подключиться`
+                : 'Сетевой PvP режим'
+            }
           >
             <Users className="w-4 h-4 text-amber-300" />
-            <span className="hidden lg:inline">{mode === 'pvp' ? `PvP (${pvpCode || 'Комната'})` : 'PvP Онлайн'}</span>
+            <span className="hidden lg:inline">{pvpButtonLabel}</span>
+
+            {/* Индикатор: пульсирующая точка со счётчиком комнат */}
+            {hasNewRoom && mode === 'single' && (
+              <span className="absolute -top-1.5 -right-1.5 flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-emerald-950 text-[10px] font-black border-2 border-emerald-950 animate-pulse">
+                {activeRoomsCount > 0 ? activeRoomsCount : '!'}
+              </span>
+            )}
           </button>
 
           <button

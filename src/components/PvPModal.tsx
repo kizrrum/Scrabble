@@ -7,6 +7,7 @@ interface PvPModalProps {
   isOpen: boolean;
   onClose: () => void;
   pvpState: PvPRoomState | null;
+  activeRooms?: ActiveRoomInfo[];
   serverUrl?: string;
   onUpdateServerUrl?: (url: string) => void;
   onCreateRoom: (playerName: string) => void;
@@ -21,6 +22,7 @@ export const PvPModal: React.FC<PvPModalProps> = ({
   isOpen,
   onClose,
   pvpState,
+  activeRooms: activeRoomsProp,
   serverUrl,
   onUpdateServerUrl,
   onCreateRoom,
@@ -36,14 +38,19 @@ export const PvPModal: React.FC<PvPModalProps> = ({
   const [chatInput, setChatInput] = useState('');
   const [copied, setCopied] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [activeRooms, setActiveRooms] = useState<ActiveRoomInfo[]>([]);
+  // Список комнат приходит из App (push через socket + fallback-опрос).
+  // Локальный state остаётся как запасной источник, если проп не передан.
+  const [localRooms, setLocalRooms] = useState<ActiveRoomInfo[]>([]);
+  const activeRooms = activeRoomsProp ?? localRooms;
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const [lanIp, setLanIp] = useState<string>('');
   const [lanPort, setLanPort] = useState<string>('');
 
-  // Background polling for active rooms when modal is open and not in active room
+  // Background polling for active rooms when modal is open and not in active room.
+  // Используется только как запасной вариант, если список не передан из App.
   useEffect(() => {
+    if (activeRoomsProp) return;
     if (!isOpen || pvpState) return;
 
     const fetchRooms = () => {
@@ -51,7 +58,7 @@ export const PvPModal: React.FC<PvPModalProps> = ({
         .then(res => res.json())
         .then(data => {
           if (data && Array.isArray(data.rooms)) {
-            setActiveRooms(data.rooms);
+            setLocalRooms(data.rooms);
           }
         })
         .catch(() => {});
@@ -60,7 +67,7 @@ export const PvPModal: React.FC<PvPModalProps> = ({
     fetchRooms();
     const interval = setInterval(fetchRooms, 3000);
     return () => clearInterval(interval);
-  }, [isOpen, pvpState]);
+  }, [isOpen, pvpState, activeRoomsProp]);
 
   useEffect(() => {
     fetch('/api/network-ip')

@@ -20,6 +20,7 @@ import {
   Tile,
   GameMode,
   PvPRoomState,
+  ActiveRoomInfo,
 } from './types';
 import {
   createEmptyBoard,
@@ -32,6 +33,7 @@ import {
 import { buildLetterBag } from './constants/letters';
 import { defaultDictionary } from './dictionary/gaddag';
 import { formatHintBreakdown } from './utils/hintUtils';
+import { diffFlashRoomCodes } from './utils/roomUtils';
 
 const SAVE_KEY = 'erudit_saved_game_v1';
 
@@ -127,6 +129,13 @@ export default function App() {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [serverUrl, setServerUrl] = useState<string>(() => resolveInitialServerUrl());
   const socketRef = useRef<Socket | null>(null);
+
+  // Список PvP-комнат, видимый даже в одиночном режиме (кнопка мигает).
+  const [activeRooms, setActiveRooms] = useState<ActiveRoomInfo[]>([]);
+  const [hasNewRoom, setHasNewRoom] = useState<boolean>(false);
+  const knownRoomCodesRef = useRef<Set<string>>(new Set());
+  const activeRoomsRef = useRef<ActiveRoomInfo[]>([]);
+  const modeRef = useRef<GameMode>('single');
 
   // Board interaction state
   const [selectedTile, setSelectedTile] = useState<Tile | null>(null);
@@ -235,6 +244,30 @@ export default function App() {
       setPvpState(prev => prev ? { ...prev, chat: chatHistory } : null);
     });
 
+    // Список PvP-комнат приходит push-ом от сервера. В одиночном режиме это
+    // включает мигание кнопки PvP и бейдж-счётчик, а также toast о новой комнате.
+    socket.on('rooms_update', (list: ActiveRoomInfo[]) => {
+      const next = Array.isArray(list) ? list : [];
+
+      const flashed = diffFlashRoomCodes(activeRoomsRef.current, next);
+      const brandNew = flashed.filter(code => !knownRoomCodesRef.current.has(code));
+
+      activeRoomsRef.current = next;
+      setActiveRooms(next);
+
+      if (brandNew.length > 0) {
+        setHasNewRoom(true);
+        // Сообщаем игроку в одиночном режиме, что появилась комната для просмотра.
+        if (modeRef.current === 'single') {
+          showToast(`🆕 Создана PvP комната ${brandNew[0]} — можно посмотреть!`, 'info');
+        }
+      }
+
+      for (const room of next) {
+        knownRoomCodesRef.current.add(room.code);
+      }
+    });
+
     // Auto-join room if URL has ?room=XYZ or stored in localStorage
     const urlParams = new URLSearchParams(window.location.search);
     const roomParam = urlParams.get('room') || localStorage.getItem('erudit_pvp_room_code');
@@ -291,6 +324,59 @@ export default function App() {
       socket.disconnect();
     };
   }, []);
+
+  // Держим актуальный режим в ref — обработчик rooms_update читает его без ре-подписки.
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  // Fallback-опрос /api/rooms: если push-событие потеряно или сокет переподключился,
+  // список не «застынет». Опрашиваем только когда вкладка видима.
+  useEffect(() => {
+    const pullRooms = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      fetch('/api/rooms')
+        .then(res => res.json())
+        .then(data => {
+          if (data && Array.isArray(data.rooms)) {
+            const next = data.rooms as ActiveRoomInfo[];
+            const flashed = diffFlashRoomCodes(activeRoomsRef.current, next);
+            const brandNew = flashed.filter(code => !knownRoomCodesRef.current.has(code));
+            activeRoomsRef.current = next;
+            setActiveRooms(next);
+            if (brandNew.length > 0) {
+              setHasNewRoom(true);
+              if (modeRef.current === 'single') {
+                showToast(`🆕 Создана PvP комната ${brandNew[0]} — можно посмотреть!`, 'info');
+              }
+            }
+            for (const room of next) knownRoomCodesRef.current.add(room.code);
+          }
+        })
+        .catch(() => {});
+    };
+
+    pullRooms();
+    const interval = setInterval(pullRooms, 15000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') pullRooms();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
+  // Открытие списка PvP снимает мигание (игрок увидел комнаты).
+  useEffect(() => {
+    if (isPvPOpen) {
+      setHasNewRoom(false);
+      for (const room of activeRoomsRef.current) knownRoomCodesRef.current.add(room.code);
+    }
+  }, [isPvPOpen]);
 
   // Initialize Single Player Game
   const startNewGame = () => {
@@ -896,6 +982,8 @@ export default function App() {
       <Header
         mode={mode}
         pvpCode={pvpState?.code}
+        activeRoomsCount={activeRooms.length}
+        hasNewRoom={hasNewRoom}
         onOpenPvPModal={() => setIsPvPOpen(true)}
         onOpenStats={() => setIsStatsOpen(true)}
         onOpenTests={() => setIsTestsOpen(true)}
@@ -963,6 +1051,7 @@ export default function App() {
         isOpen={isPvPOpen}
         onClose={() => setIsPvPOpen(false)}
         pvpState={pvpState}
+        activeRooms={activeRooms}
         serverUrl={serverUrl}
         onUpdateServerUrl={(newUrl) => {
           setServerUrl(newUrl);

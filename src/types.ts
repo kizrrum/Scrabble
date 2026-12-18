@@ -99,6 +99,9 @@ export interface ActiveRoomInfo {
   status: 'waiting' | 'active' | 'finished';
   created: number;
   turn: 'p1' | 'p2';
+  p1Connected?: boolean;
+  p2Connected?: boolean;
+  spectatable?: boolean;
 }
 
 export interface PvPRoomState {
